@@ -420,20 +420,14 @@ class _ChatScreenState extends State<ChatScreen> with TickerProviderStateMixin {
   Future<void> _loadVoicePreferences() async {
     final p = await SharedPreferences.getInstance();
     if (!mounted) return;
+    final muted = p.getBool(_prefTtsMuted) ?? false;
     setState(() {
-      _ttsMuted = p.getBool(_prefTtsMuted) ?? false;
+      _ttsMuted = muted;
       _autoReadResponses = p.getBool(_prefAutoRead) ?? true;
     });
-  }
-
-  Future<void> _persistTtsMuted() async {
-    final p = await SharedPreferences.getInstance();
-    await p.setBool(_prefTtsMuted, _ttsMuted);
-  }
-
-  Future<void> _persistAutoRead() async {
-    final p = await SharedPreferences.getInstance();
-    await p.setBool(_prefAutoRead, _autoReadResponses);
+    if (muted) {
+      unawaited(_tts.stop());
+    }
   }
 
   Future<File?> _cacheAttachmentFromUrl(String url, String? basename) async {
@@ -532,19 +526,6 @@ class _ChatScreenState extends State<ChatScreen> with TickerProviderStateMixin {
       },
     );
     if (mounted) setState(() => _speechAvailable = ok);
-  }
-
-  void _onTtsMutedChanged(bool muted) {
-    setState(() => _ttsMuted = muted);
-    if (muted) {
-      unawaited(_tts.stop());
-    }
-    unawaited(_persistTtsMuted());
-  }
-
-  void _onAutoReadChanged(bool enabled) {
-    setState(() => _autoReadResponses = enabled);
-    unawaited(_persistAutoRead());
   }
 
   Future<void> _speakAssistantReply(String markdownish) async {
@@ -1389,19 +1370,19 @@ class _ChatScreenState extends State<ChatScreen> with TickerProviderStateMixin {
                 () => _desktopSidebarExpanded = !_desktopSidebarExpanded,
               )
           : null,
-      ttsMuted: _ttsMuted,
-      onTtsMutedChanged: _onTtsMutedChanged,
-      autoReadResponses: _autoReadResponses,
-      onAutoReadChanged: _onAutoReadChanged,
       onOpenSettings: () {
-        Navigator.of(context).push<void>(
+        Navigator.of(context)
+            .push<void>(
           MaterialPageRoute<void>(
             builder: (ctx) => ChangeNotifierProvider(
               create: (_) => SettingsDropdownsNotifier(),
               child: const SettingsScreen(),
             ),
           ),
-        );
+        )
+            .then((_) {
+          if (mounted) unawaited(_loadVoicePreferences());
+        });
       },
     );
   }
@@ -1641,10 +1622,22 @@ class _ChatScreenState extends State<ChatScreen> with TickerProviderStateMixin {
     );
   }
 
-  static const Color _kModeFlash = Color(0xFF22C55E);
-  static const Color _kModeBrain = Color(0xFF3B82F6);
-  static const Color _kModeUltimate = Color(0xFFA855F7);
-  static const Color _kModeArtist = Color(0xFFF59E0B);
+  /// Caption above assistant image tiles: same ``` Smart Copy as text replies.
+  Widget _buildImageCaptionMarkdown(
+    BuildContext context,
+    String caption,
+    Color foreground,
+  ) {
+    final data = caption.trim().isEmpty ? '\u200b' : caption;
+    return MarkdownBody(
+      data: data,
+      selectable: true,
+      styleSheet: _markdownStyle(context, foreground),
+      builders: <String, MarkdownElementBuilder>{
+        'pre': _kCopyablePreBuilder,
+      },
+    );
+  }
 
   void _onComposerAttachMenuSelected(String value, ChatState chatState) {
     switch (value) {
@@ -1833,153 +1826,6 @@ class _ChatScreenState extends State<ChatScreen> with TickerProviderStateMixin {
     );
   }
 
-  Widget _buildThinkingModeSelector(ThemeData theme) {
-    final chatState = context.watch<ChatState>();
-    final disabled = _sending;
-    final prep = chatState.preparingMode;
-
-    Widget modeButton({
-      required ChatMode mode,
-      required String tooltip,
-      required Color accent,
-      String? emoji,
-      String? textLabel,
-    }) {
-      assert(emoji != null || textLabel != null);
-      final selected = chatState.chatMode == mode;
-      final fg = selected ? accent : theme.colorScheme.onSurfaceVariant;
-      final Widget iconChild = textLabel != null
-          ? FittedBox(
-              fit: BoxFit.scaleDown,
-              child: Text(
-                textLabel,
-                textAlign: TextAlign.center,
-                maxLines: 2,
-                style: theme.textTheme.labelMedium?.copyWith(
-                  color: fg,
-                  fontWeight: FontWeight.w600,
-                  height: 1.1,
-                ),
-              ),
-            )
-          : Text(
-              emoji!,
-              style: TextStyle(fontSize: 22, color: fg),
-            );
-      return Expanded(
-        child: IconButton(
-          tooltip: tooltip,
-          onPressed: disabled
-              ? null
-              : () => unawaited(chatState.selectModeForUser(mode)),
-          style: IconButton.styleFrom(
-            padding: const EdgeInsets.symmetric(vertical: 14),
-            backgroundColor: selected
-                ? accent.withValues(alpha: 0.22)
-                : theme.colorScheme.surfaceContainerHighest
-                    .withValues(alpha: 0.4),
-            foregroundColor: fg,
-            shape: RoundedRectangleBorder(
-              borderRadius: BorderRadius.circular(14),
-              side: BorderSide(
-                color: selected
-                    ? accent
-                    : theme.colorScheme.outlineVariant
-                        .withValues(alpha: 0.5),
-                width: selected ? 2 : 1,
-              ),
-            ),
-          ),
-          icon: iconChild,
-        ),
-      );
-    }
-
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.stretch,
-      children: [
-        Text(
-          'Thinking Mode',
-          style: theme.textTheme.labelLarge?.copyWith(
-            color: theme.colorScheme.onSurfaceVariant,
-            fontWeight: FontWeight.w600,
-          ),
-        ),
-        const SizedBox(height: 8),
-        Row(
-          children: [
-            modeButton(
-              mode: ChatMode.flash,
-              emoji: '⚡',
-              tooltip: 'Flash — brief answers',
-              accent: _kModeFlash,
-            ),
-            const SizedBox(width: 8),
-            modeButton(
-              mode: ChatMode.brain,
-              emoji: '🧠',
-              tooltip: 'Brain — balanced',
-              accent: _kModeBrain,
-            ),
-            const SizedBox(width: 8),
-            modeButton(
-              mode: ChatMode.ultimate,
-              emoji: '💎',
-              tooltip: 'Ultimate — DeepSeek reasoning',
-              accent: _kModeUltimate,
-            ),
-            const SizedBox(width: 8),
-            modeButton(
-              mode: ChatMode.artist,
-              textLabel: '🎨 Artist',
-              tooltip: 'Artist — vivid, visual answers',
-              accent: _kModeArtist,
-            ),
-          ],
-        ),
-        if (prep) ...[
-          const SizedBox(height: 10),
-          Material(
-            borderRadius: BorderRadius.circular(10),
-            color: theme.colorScheme.surfaceContainerHighest.withValues(alpha: 0.65),
-            child: Padding(
-              padding: const EdgeInsets.fromLTRB(12, 10, 12, 12),
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.stretch,
-                children: [
-                  Text(
-                    'Preparing AI…',
-                    style: theme.textTheme.titleSmall?.copyWith(
-                      fontWeight: FontWeight.w600,
-                    ),
-                  ),
-                  const SizedBox(height: 4),
-                  Text(
-                    'Loading the selected model into memory. Send is paused briefly.',
-                    style: theme.textTheme.bodySmall?.copyWith(
-                      color: theme.colorScheme.onSurfaceVariant,
-                      height: 1.35,
-                    ),
-                  ),
-                  const SizedBox(height: 10),
-                  ClipRRect(
-                    borderRadius: BorderRadius.circular(4),
-                    child: LinearProgressIndicator(
-                      minHeight: 4,
-                      backgroundColor: theme.colorScheme.outlineVariant
-                          .withValues(alpha: 0.35),
-                      color: theme.colorScheme.tertiary,
-                    ),
-                  ),
-                ],
-              ),
-            ),
-          ),
-        ],
-      ],
-    );
-  }
-
   Future<void> _send() async {
     final prompt = _textController.text.trim();
     if (_sending) {
@@ -2156,7 +2002,7 @@ class _ChatScreenState extends State<ChatScreen> with TickerProviderStateMixin {
             _messages.add(
               ChatMessage(
                 text:
-                    '🎨 Artist Specialist is painting your request... please wait.',
+                    '🧠 DeepSeek is expanding your prompt for better quality...',
                 isUser: false,
                 isGenerating: true,
                 pendingArtistMode: true,
@@ -2509,6 +2355,7 @@ class _ChatScreenState extends State<ChatScreen> with TickerProviderStateMixin {
       ttsMuted: _ttsMuted,
       attachmentStrip: attachmentStrip,
       buildAssistantMarkdown: _buildAiMessageBody,
+      buildImageCaptionMarkdown: _buildImageCaptionMarkdown,
       buildPerfFooter: _buildAiMessagePerfFooter,
       onEditUserMessage: _editUserMessage,
       onCopyEntireMessage: _copyAiText,
@@ -2671,10 +2518,6 @@ class _ChatScreenState extends State<ChatScreen> with TickerProviderStateMixin {
                 children: [
                   if (_pendingAttachments.isNotEmpty)
                     _buildPendingAttachmentStrip(theme),
-                  Padding(
-                    padding: const EdgeInsets.only(bottom: 10),
-                    child: _buildThinkingModeSelector(theme),
-                  ),
                   Row(
                     crossAxisAlignment: CrossAxisAlignment.end,
                     children: [

@@ -96,6 +96,11 @@ MODE_ARTIST_INSTRUCTION = (
     "When the user wants art, scenes, or image-generation prompts, give clear, "
     "detail-rich descriptions suitable for text-to-image models."
 )
+ARTIST_PROMPT_EXPANSION_SYSTEM = (
+    "You are a Stable Diffusion prompt engineer. Rewrite the user request into a "
+    "highly detailed, 100-word artistic prompt. Use keywords like cinematic lighting, "
+    "8k, hyper-realistic, and intricate textures. Output ONLY the rewritten prompt."
+)
 
 # Prepended to assistant replies when the user shares an image (vision / llava turn).
 VISION_IMAGE_REPLY_PREAMBLE = (
@@ -121,13 +126,27 @@ SDXL_DEVICE = os.environ.get("SDXL_DEVICE", "").strip().lower()
 SDXL_TURBO_MODEL_ID = "stabilityai/sdxl-turbo"
 # Declared model name for Artist-mode /chat image responses (SDXL Turbo via diffusers).
 CHAT_IMAGE_MODEL_SDXL_TURBO = "Stable-Diffusion-Turbo"
-# SDXL-Turbo fast path (see [generate_image_task]).
-SDXL_TURBO_NUM_INFERENCE_STEPS = 2
+# SDXL-Turbo generation defaults (see [generate_image_task]).
+SDXL_TURBO_NUM_INFERENCE_STEPS = 4
+# Distilled Turbo models expect CFG ≈ 0; values like 7.5 (normal SDXL) yield burnt / noisy output.
+# Override with env ``SDXL_GUIDANCE_SCALE`` only if you switch to a non-Turbo checkpoint.
+SDXL_GUIDANCE_SCALE = float(
+    (os.environ.get("SDXL_GUIDANCE_SCALE", "0") or "0").strip() or "0"
+)
+SDXL_NEGATIVE_PROMPT = (
+    "blurry, distorted, low quality, bad anatomy, text, watermark, "
+    "lowres, error, cropped, worst quality, username"
+)
 OLLAMA_BASE = os.environ.get("OLLAMA_HOST", "http://localhost:11434").rstrip("/")
 DEFAULT_MODEL = os.environ.get("OLLAMA_MODEL", "llama3.2")
 OLLAMA_MODEL_FLASH = os.environ.get("OLLAMA_MODEL_FLASH", "llama3.2")
 OLLAMA_MODEL_BRAIN = os.environ.get("OLLAMA_MODEL_BRAIN", "llama3.2")
 OLLAMA_MODEL_ULTIMATE = os.environ.get("OLLAMA_MODEL_ULTIMATE", "deepseek-r1:8b")
+# Fast Ollama model for Artist-mode prompt expansion before SDXL (default: same as Flash).
+OLLAMA_MODEL_ARTIST_EXPAND = os.environ.get(
+    "OLLAMA_MODEL_ARTIST_EXPAND",
+    OLLAMA_MODEL_FLASH,
+)
 # Small/fast model for session auto-title (first turn only), default llama3.2.
 OLLAMA_MODEL_SESSION_TITLE = os.environ.get(
     "OLLAMA_MODEL_SESSION_TITLE",
@@ -503,8 +522,10 @@ def generate_image_task(
 ) -> LocalImageResult:
     """512×512 PNG using SDXL Turbo (``stabilityai/sdxl-turbo``); file ``static/images/gen_<uuid>.png``.
 
-    Uses ``num_inference_steps=SDXL_TURBO_NUM_INFERENCE_STEPS`` for speed. When ``for_artist_mode``,
-    assistant markdown includes a fenced code block with the exact prompt (Smart Copy).
+    Uses ``SDXL_NEGATIVE_PROMPT``, ``SDXL_TURBO_NUM_INFERENCE_STEPS``, and ``SDXL_GUIDANCE_SCALE``
+    (Turbo: keep CFG at 0 unless you know the checkpoint needs otherwise). Call sites may expand
+    the prompt via Ollama before invoking this. When ``for_artist_mode``, assistant markdown includes
+    a fenced code block with the exact prompt (Smart Copy). CUDA cache is cleared after decode.
     """
     text = (prompt or "").strip()
     if not text:
@@ -519,6 +540,8 @@ def generate_image_task(
             detail="PyTorch and Pillow are required for image generation",
         ) from e
 
+    neg_prompt = SDXL_NEGATIVE_PROMPT
+
     STATIC_IMAGES_DIR.mkdir(parents=True, exist_ok=True)
     fname = f"gen_{uuid.uuid4().hex}.png"
     path = STATIC_IMAGES_DIR / fname
@@ -530,12 +553,15 @@ def generate_image_task(
         with torch.inference_mode():
             result = pipe(
                 prompt=text,
+                negative_prompt=neg_prompt,
                 height=512,
                 width=512,
                 num_inference_steps=SDXL_TURBO_NUM_INFERENCE_STEPS,
-                guidance_scale=0.0,
+                guidance_scale=SDXL_GUIDANCE_SCALE,
             )
         image = result.images[0]
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
 
     if image.size != (512, 512):
         image = image.resize((512, 512), Image.Resampling.LANCZOS)
@@ -1011,6 +1037,55 @@ def _post_ollama_chat(
     if not isinstance(text, str):
         raise HTTPException(status_code=502, detail="Unexpected Ollama chat response")
     return text
+
+
+def _strip_outer_markdown_fence(text: str) -> str:
+    """If the model wrapped the prompt in a fenced block, keep inner content only."""
+    t = text.strip()
+    if not t.startswith("```"):
+        return t
+    lines = t.split("\n")
+    if not lines:
+        return t
+    lines = lines[1:]
+    while lines and lines[-1].strip() == "```":
+        lines = lines[:-1]
+    return "\n".join(lines).strip()
+
+
+def _normalize_expanded_artist_prompt(raw_ollama: str) -> str:
+    """Turn model output into a single clean line/block for SDXL."""
+    t = (raw_ollama or "").strip()
+    if not t:
+        return ""
+    if "`</redacted_thinking>`" in t:
+        t = t.split("`</redacted_thinking>`", 1)[-1].strip()
+    if "</think>" in t:
+        t = t.split("</think>", 1)[-1].strip()
+    t = _strip_outer_markdown_fence(t)
+    return t.strip()
+
+
+def _expand_artist_prompt_via_ollama(
+    user_request: str,
+    *,
+    temperature: float,
+) -> str:
+    """Call Ollama once to rewrite the user idea into a rich SDXL prompt."""
+    text = (user_request or "").strip()
+    if not text:
+        return ""
+    messages: list[dict] = [
+        {"role": ROLE_SYSTEM, "content": ARTIST_PROMPT_EXPANSION_SYSTEM},
+        {"role": ROLE_USER, "content": text},
+    ]
+    raw = _post_ollama_chat(
+        OLLAMA_MODEL_ARTIST_EXPAND,
+        messages,
+        temperature=temperature,
+    )
+    expanded = _normalize_expanded_artist_prompt(raw)
+    return expanded
 
 
 def _iter_ollama_chat_deltas(
@@ -1718,11 +1793,41 @@ def _prepare_chat(
 
     prior = _last_messages_for_context(db, session.id, limit=CONTEXT_MESSAGE_LIMIT)
 
-    # Artist mode (``body.mode == "Artist"`` after validation): SDXL only, no Ollama.
+    # Artist mode: Ollama expands the user request, then SDXL generates from that text.
     # Runs before keyword-based image routing so explicit mode wins over prompt text.
     if image_b64 is None and mode_key == ThinkingMode.ARTIST.value:
-        img_prompt = (body.prompt or "").strip() or (stored_user_content or "").strip()
+        raw_artist_request = (body.prompt or "").strip() or (
+            stored_user_content or ""
+        ).strip()
+        sys_settings = _get_system_settings_singleton(db)
         gen_t0 = time.perf_counter()
+        img_prompt = raw_artist_request
+        try:
+            expanded = _expand_artist_prompt_via_ollama(
+                raw_artist_request,
+                temperature=float(sys_settings.temperature),
+            )
+            if expanded:
+                img_prompt = expanded
+                logger.info(
+                    "Artist prompt expansion: model=%s chars_in=%d chars_out=%d preview=%r",
+                    OLLAMA_MODEL_ARTIST_EXPAND,
+                    len(raw_artist_request),
+                    len(expanded),
+                    expanded[:160] + ("…" if len(expanded) > 160 else ""),
+                )
+            else:
+                logger.warning(
+                    "Artist prompt expansion empty; using raw user prompt (len=%d)",
+                    len(raw_artist_request),
+                )
+        except HTTPException as exp_exc:
+            d = exp_exc.detail
+            detail = d if isinstance(d, str) else str(d)
+            logger.warning(
+                "Artist prompt expansion failed (%s); using raw prompt for SDXL",
+                detail,
+            )
         try:
             outcome = generate_image_task(
                 img_prompt,
@@ -1801,9 +1906,37 @@ def _prepare_chat(
         )
     if _wants_image:
         logger.info("Prompt router: SDXL local image generation session_id=%s", session.id)
+        sys_settings = _get_system_settings_singleton(db)
+        img_prompt = _router_prompt
+        try:
+            expanded = _expand_artist_prompt_via_ollama(
+                _router_prompt,
+                temperature=float(sys_settings.temperature),
+            )
+            if expanded:
+                img_prompt = expanded
+                logger.info(
+                    "Image-router prompt expansion: model=%s chars_in=%d chars_out=%d preview=%r",
+                    OLLAMA_MODEL_ARTIST_EXPAND,
+                    len(_router_prompt),
+                    len(expanded),
+                    expanded[:160] + ("…" if len(expanded) > 160 else ""),
+                )
+            else:
+                logger.warning(
+                    "Image-router prompt expansion empty; using raw prompt (len=%d)",
+                    len(_router_prompt),
+                )
+        except HTTPException as exp_exc:
+            d = exp_exc.detail
+            detail = d if isinstance(d, str) else str(d)
+            logger.warning(
+                "Image-router prompt expansion failed (%s); using raw prompt for SDXL",
+                detail,
+            )
         gen_t0 = time.perf_counter()
         outcome = generate_image_task(
-            body.prompt.strip(),
+            img_prompt,
             public_origin=str(request.base_url).rstrip("/"),
         )
         generation_duration = round(time.perf_counter() - gen_t0, 6)

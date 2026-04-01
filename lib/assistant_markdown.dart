@@ -126,6 +126,9 @@ class CopyableCodeBlockBuilder extends MarkdownElementBuilder {
     final lang = _preLanguage(element);
     final display = raw.replaceAll('\t', '  ');
     final langLabel = lang != null && lang.isNotEmpty;
+    // ``` with no language (e.g. Artist expanded prompt) must still use a valid highlighter id.
+    final highlightLanguage =
+        lang != null && lang.isNotEmpty ? lang : 'plaintext';
 
     return Padding(
       padding: const EdgeInsets.only(bottom: 12),
@@ -146,7 +149,7 @@ class CopyableCodeBlockBuilder extends MarkdownElementBuilder {
                 color: _kPanelInner,
                 child: HighlightView(
                   display,
-                  language: lang,
+                  language: highlightLanguage,
                   theme: vs2015Theme,
                   padding: EdgeInsets.fromLTRB(
                     12,

@@ -73,6 +73,7 @@ class MessageBubble extends StatelessWidget {
     required this.ttsMuted,
     this.attachmentStrip,
     required this.buildAssistantMarkdown,
+    required this.buildImageCaptionMarkdown,
     required this.buildPerfFooter,
     required this.onEditUserMessage,
     required this.onCopyEntireMessage,
@@ -89,6 +90,9 @@ class MessageBubble extends StatelessWidget {
   final Widget? attachmentStrip;
   final Widget Function(BuildContext context, ChatMessage m, Color fg)
       buildAssistantMarkdown;
+  /// Markdown above image tiles (fenced blocks get Smart Copy on ```).
+  final Widget Function(BuildContext context, String markdownCaption, Color fg)
+      buildImageCaptionMarkdown;
   final Widget Function(ThemeData theme, ChatMessage m) buildPerfFooter;
   final void Function(int index) onEditUserMessage;
   final void Function(String text) onCopyEntireMessage;
@@ -133,6 +137,7 @@ class MessageBubble extends StatelessWidget {
                               message: message,
                               foreground: bubbleFg,
                               theme: theme,
+                              buildCaptionMarkdown: buildImageCaptionMarkdown,
                             )
                           : buildAssistantMarkdown(context, message, bubbleFg),
             if (!isUser && !message.isError && !message.isGenerating) buildPerfFooter(theme, message),
@@ -216,6 +221,9 @@ class _ArtistModeLoadingBubble extends StatefulWidget {
 class _ArtistModeLoadingBubbleState extends State<_ArtistModeLoadingBubble> {
   late final DateTime _startedAt;
   Timer? _tick;
+  Timer? _phaseTimer;
+  /// After 2s: show SDXL / painting status (prompt expansion is first phase).
+  bool _paintingPhase = false;
 
   @override
   void initState() {
@@ -224,10 +232,14 @@ class _ArtistModeLoadingBubbleState extends State<_ArtistModeLoadingBubble> {
     _tick = Timer.periodic(const Duration(seconds: 1), (_) {
       if (mounted) setState(() {});
     });
+    _phaseTimer = Timer(const Duration(seconds: 2), () {
+      if (mounted) setState(() => _paintingPhase = true);
+    });
   }
 
   @override
   void dispose() {
+    _phaseTimer?.cancel();
     _tick?.cancel();
     super.dispose();
   }
@@ -236,6 +248,9 @@ class _ArtistModeLoadingBubbleState extends State<_ArtistModeLoadingBubble> {
   Widget build(BuildContext context) {
     final elapsed = DateTime.now().difference(_startedAt);
     final sec = elapsed.inSeconds;
+    final statusText = _paintingPhase
+        ? '🎨 Specialist Artist is now painting (this may take 10-20 seconds)...'
+        : '🧠 DeepSeek is expanding your prompt for better quality...';
     return Padding(
       padding: const EdgeInsets.symmetric(vertical: 8),
       child: Column(
@@ -255,7 +270,7 @@ class _ArtistModeLoadingBubbleState extends State<_ArtistModeLoadingBubble> {
               const SizedBox(width: 14),
               Expanded(
                 child: Text(
-                  '🎨 Artist Specialist is painting your request... please wait.',
+                  statusText,
                   style: widget.theme.textTheme.bodyLarge?.copyWith(
                     color: widget.foreground,
                     height: 1.45,
@@ -326,11 +341,14 @@ class _AssistantImageTile extends StatelessWidget {
     required this.message,
     required this.foreground,
     required this.theme,
+    required this.buildCaptionMarkdown,
   });
 
   final ChatMessage message;
   final Color foreground;
   final ThemeData theme;
+  final Widget Function(BuildContext context, String markdownCaption, Color fg)
+      buildCaptionMarkdown;
 
   @override
   Widget build(BuildContext context) {
@@ -354,13 +372,7 @@ class _AssistantImageTile extends StatelessWidget {
       mainAxisSize: MainAxisSize.min,
       children: [
         if (caption.isNotEmpty) ...[
-          SelectableText(
-            caption,
-            style: theme.textTheme.bodyLarge?.copyWith(
-              color: foreground,
-              height: 1.45,
-            ),
-          ),
+          buildCaptionMarkdown(context, caption, foreground),
           const SizedBox(height: 10),
         ],
         Stack(

@@ -85,10 +85,6 @@ class AppSidebar extends StatelessWidget {
     required this.onDeleteSession,
     required this.onMoveSession,
     required this.locateSessionFolder,
-    required this.ttsMuted,
-    required this.onTtsMutedChanged,
-    required this.autoReadResponses,
-    required this.onAutoReadChanged,
     required this.onOpenSettings,
     this.showCollapseToggle = false,
     this.onToggleCollapse,
@@ -116,16 +112,6 @@ class AppSidebar extends StatelessWidget {
   final void Function(int sessionId, int? folderId) onMoveSession;
 
   final LocateSessionFolder locateSessionFolder;
-
-  /// When true, assistant replies are not read aloud ([flutter_tts] off).
-  final bool ttsMuted;
-
-  final ValueChanged<bool> onTtsMutedChanged;
-
-  /// When true (and [ttsMuted] is false), new assistant replies are spoken automatically.
-  final bool autoReadResponses;
-
-  final ValueChanged<bool> onAutoReadChanged;
 
   final VoidCallback onOpenSettings;
 
@@ -379,58 +365,6 @@ class AppSidebar extends StatelessWidget {
           ),
         ),
         Padding(
-          padding: const EdgeInsets.fromLTRB(12, 0, 12, 4),
-          child: Row(
-            children: [
-              Icon(
-                ttsMuted ? Icons.volume_off_outlined : Icons.volume_up_outlined,
-                size: 20,
-                color: theme.colorScheme.onSurfaceVariant,
-              ),
-              const SizedBox(width: 8),
-              Expanded(
-                child: Text(
-                  'AI voice',
-                  style: theme.textTheme.bodySmall?.copyWith(
-                    color: theme.colorScheme.onSurfaceVariant,
-                  ),
-                ),
-              ),
-              Switch(
-                value: !ttsMuted,
-                onChanged: (enabled) {
-                  onTtsMutedChanged(!enabled);
-                },
-              ),
-            ],
-          ),
-        ),
-        Padding(
-          padding: const EdgeInsets.fromLTRB(12, 0, 12, 8),
-          child: Row(
-            children: [
-              Icon(
-                Icons.record_voice_over_outlined,
-                size: 20,
-                color: theme.colorScheme.onSurfaceVariant,
-              ),
-              const SizedBox(width: 8),
-              Expanded(
-                child: Text(
-                  'Auto-read',
-                  style: theme.textTheme.bodySmall?.copyWith(
-                    color: theme.colorScheme.onSurfaceVariant,
-                  ),
-                ),
-              ),
-              Switch(
-                value: autoReadResponses,
-                onChanged: onAutoReadChanged,
-              ),
-            ],
-          ),
-        ),
-        Padding(
           padding: const EdgeInsets.fromLTRB(10, 0, 4, 0),
           child: Row(
             children: [
@@ -538,29 +472,6 @@ class AppSidebar extends StatelessWidget {
           icon: Icon(
             Icons.add,
             color: theme.colorScheme.primary.withValues(alpha: 0.95),
-          ),
-        ),
-        IconButton(
-          tooltip: ttsMuted ? 'Unmute AI voice' : 'Mute AI voice',
-          onPressed: () => onTtsMutedChanged(!ttsMuted),
-          icon: Icon(
-            ttsMuted ? Icons.volume_off_outlined : Icons.volume_up_outlined,
-            color: ttsMuted
-                ? theme.colorScheme.error.withValues(alpha: 0.9)
-                : theme.colorScheme.onSurfaceVariant,
-          ),
-        ),
-        IconButton(
-          tooltip: autoReadResponses
-              ? 'Auto-read replies: on'
-              : 'Auto-read replies: off',
-          onPressed: () => onAutoReadChanged(!autoReadResponses),
-          icon: Icon(
-            Icons.record_voice_over_outlined,
-            size: 22,
-            color: autoReadResponses
-                ? theme.colorScheme.primary.withValues(alpha: 0.9)
-                : theme.colorScheme.onSurfaceVariant.withValues(alpha: 0.45),
           ),
         ),
         IconButton(

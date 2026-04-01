@@ -4,6 +4,7 @@ import 'dart:convert';
 import 'package:flutter/material.dart';
 import 'package:http/http.dart' as http;
 import 'package:provider/provider.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 
 import 'api_config.dart';
 import 'chat_state.dart';
@@ -14,6 +15,9 @@ import 'settings_system_prompt_presets.dart';
 String get _settingsUrl => '$kApiBase/settings';
 
 String get _settingsOptionsUrl => '$kApiBase/settings/options';
+
+const _prefTtsMuted = 'prefs_tts_muted';
+const _prefAutoRead = 'prefs_auto_read_responses';
 
 String _systemPromptDropdownLabel(String value) {
   if (value == kSettingsAddNew) return 'Add new…';
@@ -41,6 +45,9 @@ class _SettingsScreenState extends State<SettingsScreen> {
   double _temperature = 0.7;
   int _expertiseLevel = 5;
   bool _strictMode = false;
+
+  bool _ttsMuted = false;
+  bool _autoReadResponses = true;
 
   bool _loading = true;
   String? _loadError;
@@ -92,6 +99,14 @@ class _SettingsScreenState extends State<SettingsScreen> {
       _loadError = null;
     });
     try {
+      final prefs = await SharedPreferences.getInstance();
+      if (mounted) {
+        setState(() {
+          _ttsMuted = prefs.getBool(_prefTtsMuted) ?? false;
+          _autoReadResponses = prefs.getBool(_prefAutoRead) ?? true;
+        });
+      }
+
       final results = await Future.wait([
         http.get(Uri.parse(_settingsUrl)),
         http.get(Uri.parse(_settingsOptionsUrl)),
@@ -360,6 +375,44 @@ class _SettingsScreenState extends State<SettingsScreen> {
                       ),
                     ),
                   ),
+                _sectionTitle(theme, 'Voice'),
+                SwitchListTile(
+                  contentPadding: EdgeInsets.zero,
+                  secondary: Icon(
+                    _ttsMuted
+                        ? Icons.volume_off_outlined
+                        : Icons.volume_up_outlined,
+                    color: theme.colorScheme.onSurfaceVariant,
+                  ),
+                  title: const Text('AI voice'),
+                  subtitle: const Text(
+                    'When off, assistant replies are not read aloud.',
+                  ),
+                  value: !_ttsMuted,
+                  onChanged: (enabled) async {
+                    final muted = !enabled;
+                    setState(() => _ttsMuted = muted);
+                    final p = await SharedPreferences.getInstance();
+                    await p.setBool(_prefTtsMuted, muted);
+                  },
+                ),
+                SwitchListTile(
+                  contentPadding: EdgeInsets.zero,
+                  secondary: Icon(
+                    Icons.record_voice_over_outlined,
+                    color: theme.colorScheme.onSurfaceVariant,
+                  ),
+                  title: const Text('Auto-read'),
+                  subtitle: const Text(
+                    'Speak new assistant replies automatically.',
+                  ),
+                  value: _autoReadResponses,
+                  onChanged: (v) async {
+                    setState(() => _autoReadResponses = v);
+                    final p = await SharedPreferences.getInstance();
+                    await p.setBool(_prefAutoRead, v);
+                  },
+                ),
                 _sectionTitle(theme, 'AI persona'),
                 Tooltip(
                   message:
