@@ -22,18 +22,24 @@ _ensure_db_dependencies()
 
 import asyncio
 import base64
+import json
 import logging
 import os
+import re
 import time
 import secrets
 import tempfile
 import threading
+import uuid
 from contextlib import asynccontextmanager
-from datetime import datetime
+from dataclasses import dataclass
+from datetime import datetime, timezone
 from pathlib import Path
+from typing import Any, Literal, NamedTuple
 
 import httpx
-from fastapi import BackgroundTasks, Depends, FastAPI, File, HTTPException, Response, UploadFile
+from fastapi import BackgroundTasks, Depends, FastAPI, File, HTTPException, Request, Response, UploadFile
+from fastapi.responses import StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 from sqlalchemy import select
@@ -43,7 +49,15 @@ from starlette.middleware.cors import CORSMiddleware
 
 from database import Base, engine, get_db, SessionLocal
 from migrations import migrate_sqlite_schema
-from models import ChatSession, CustomOption, Folder, Message, Setting, SystemSettings
+from models import (
+    ChatSession,
+    CustomOption,
+    Folder,
+    Message,
+    Setting,
+    SystemSettings,
+    ThinkingMode,
+)
 from persona_builtins import (
     BUILTIN_AI_CHARACTERS,
     BUILTIN_AI_CHARACTERS_ORDERED,
@@ -55,6 +69,9 @@ from persona_builtins import (
     BUILTIN_SYSTEM_PROMPT_BODIES_ORDERED,
 )
 import rag_memory
+
+# Lazy-loaded text-to-image pipeline (stabilityai/sdxl-turbo); see [get_image_pipe].
+image_pipe = None
 
 logging.basicConfig(
     level=logging.INFO,
@@ -74,6 +91,11 @@ MODE_ULTIMATE_INSTRUCTION = (
     "You are in Ultimate Mode. Provide a flawless, logically sound, and highly "
     "detailed response. Take all the time you need to think."
 )
+MODE_ARTIST_INSTRUCTION = (
+    "You are in Artist Mode. Prefer vivid, visual language and concrete imagery. "
+    "When the user wants art, scenes, or image-generation prompts, give clear, "
+    "detail-rich descriptions suitable for text-to-image models."
+)
 
 # Prepended to assistant replies when the user shares an image (vision / llava turn).
 VISION_IMAGE_REPLY_PREAMBLE = (
@@ -90,6 +112,17 @@ OLLAMA_NUM_CTX = 8192
 SETTINGS_KEY_SYSTEM_PROMPT = "system_prompt"
 
 UPLOAD_DIR = Path(os.environ.get("UPLOAD_DIR", "uploads")).resolve()
+SERVER_ROOT = Path(__file__).resolve().parent
+STATIC_DIR = SERVER_ROOT / "static"
+STATIC_IMAGES_DIR = STATIC_DIR / "images"
+# Local image generation (SDXL Turbo). Optional: force "cpu" or "cuda".
+SDXL_DEVICE = os.environ.get("SDXL_DEVICE", "").strip().lower()
+# SDXL Turbo model id for [get_image_pipe] (``torch.float16`` on CUDA).
+SDXL_TURBO_MODEL_ID = "stabilityai/sdxl-turbo"
+# Declared model name for Artist-mode /chat image responses (SDXL Turbo via diffusers).
+CHAT_IMAGE_MODEL_SDXL_TURBO = "Stable-Diffusion-Turbo"
+# SDXL-Turbo fast path (see [generate_image_task]).
+SDXL_TURBO_NUM_INFERENCE_STEPS = 2
 OLLAMA_BASE = os.environ.get("OLLAMA_HOST", "http://localhost:11434").rstrip("/")
 DEFAULT_MODEL = os.environ.get("OLLAMA_MODEL", "llama3.2")
 OLLAMA_MODEL_FLASH = os.environ.get("OLLAMA_MODEL_FLASH", "llama3.2")
@@ -102,6 +135,11 @@ OLLAMA_MODEL_SESSION_TITLE = os.environ.get(
 )
 # Vision-capable Ollama models (llava, moondream, etc. — user can set OLLAMA_VISION_MODEL=moondream).
 OLLAMA_VISION_MODEL = os.environ.get("OLLAMA_VISION_MODEL", "llava")
+# If True (default), unload Ollama-loaded models before SDXL runs — avoids GPU RAM spikes when
+# both DeepSeek/LLM and SDXL-Turbo would otherwise overlap (typical 16 GB setups).
+OLLAMA_UNLOAD_BEFORE_SDXL = os.environ.get(
+    "OLLAMA_UNLOAD_BEFORE_SDXL", "1"
+).strip().lower() in ("1", "true", "yes", "on")
 PUBLIC_BASE_URL = os.environ.get("PUBLIC_BASE_URL", "").rstrip("/")
 MAX_UPLOAD_BYTES = int(os.environ.get("MAX_UPLOAD_BYTES", str(50 * 1024 * 1024)))
 WHISPER_MODEL_SIZE = os.environ.get("WHISPER_MODEL", "small")
@@ -129,6 +167,10 @@ _VISION_NAME_HINTS = (
 
 _whisper_lock = threading.Lock()
 _whisper_model = None
+
+# Serialize local image generation; initialization uses [_image_pipe_init_lock] inside [get_image_pipe].
+_image_gen_lock = threading.Lock()
+_image_pipe_init_lock = threading.Lock()
 
 
 class WhisperNotAvailable(RuntimeError):
@@ -265,6 +307,258 @@ def _upload_public_url(relative_path: str) -> str:
     return rel
 
 
+# --- Prompt router: local SDXL Turbo image generation (bypasses Ollama) ---
+# Matched against the raw user ``prompt`` (not RAG/attachment-injected context) so PDFs
+# that mention "draw" don't accidentally trigger generation.
+
+# Whole-word triggers (case-insensitive) — avoids matching "withdraw" via "draw".
+_IMAGE_GEN_WORD_TRIGGERS: tuple[str, ...] = (
+    "draw",
+    "drawing",
+    "sketch",
+    "redraw",
+    "illustrate",
+)
+
+# Multi-word / unambiguous phrases (substring match).
+_IMAGE_GEN_PHRASE_TRIGGERS: tuple[str, ...] = (
+    "generate image",
+    "generate images",
+    "create image",
+    "create images",
+    "make a picture",
+    "make an image",
+    "create a picture",
+    "create an image",
+    "generate a picture",
+    "generate an image",
+    "paint a picture",
+    "paint me a",
+)
+
+
+def _prompt_requests_local_image(raw_prompt: str) -> bool:
+    """True if the message should route to [generate_image_task] instead of Ollama."""
+    s = (raw_prompt or "").strip().lower()
+    if not s:
+        return False
+    for w in _IMAGE_GEN_WORD_TRIGGERS:
+        if re.search(rf"\b{re.escape(w)}\b", s):
+            return True
+    for p in _IMAGE_GEN_PHRASE_TRIGGERS:
+        if p in s:
+            return True
+    return False
+
+
+class LocalImageResult(NamedTuple):
+    """Text for the assistant turn (markdown) + canonical static URL path for API clients."""
+
+    assistant_markdown: str
+    url_path: str
+
+
+def get_image_pipe() -> Any:
+    """Load and return the shared SDXL-Turbo text-to-image pipeline (CUDA ``float16`` if available).
+
+    Uses ``SDXL_DEVICE`` env when set to ``cpu`` or ``cuda``; otherwise picks CUDA if available.
+    Caller should hold [_image_gen_lock] during inference; this function uses [_image_pipe_init_lock]
+    only for first-load.
+    """
+    global image_pipe
+    if image_pipe is not None:
+        return image_pipe
+    with _image_pipe_init_lock:
+        if image_pipe is not None:
+            return image_pipe
+        try:
+            import gc
+
+            import torch
+            from diffusers import AutoPipelineForText2Image
+        except ImportError as e:
+            raise HTTPException(
+                status_code=503,
+                detail="diffusers + torch are required (pip install diffusers torch)",
+            ) from e
+        if SDXL_DEVICE in ("cpu", "cuda"):
+            device = SDXL_DEVICE
+        else:
+            device = "cuda" if torch.cuda.is_available() else "cpu"
+        dtype = torch.float16 if device == "cuda" else torch.float32
+        load_kw: dict[str, Any] = {"torch_dtype": dtype}
+        if device == "cuda":
+            load_kw["variant"] = "fp16"
+        gc.collect()
+        if device == "cuda":
+            torch.cuda.empty_cache()
+        logger.info(
+            "🎨 Loading Image Worker (SDXL-Turbo) %s device=%s dtype=%s",
+            SDXL_TURBO_MODEL_ID,
+            device,
+            dtype,
+        )
+        image_pipe = AutoPipelineForText2Image.from_pretrained(
+            SDXL_TURBO_MODEL_ID,
+            **load_kw,
+        ).to(device)
+        if device == "cpu":
+            image_pipe.enable_attention_slicing()
+        return image_pipe
+
+
+def _ollama_loaded_model_names_sync() -> list[str]:
+    """Models currently resident in Ollama (``GET /api/ps``). Empty if Ollama is down or API missing."""
+    try:
+        with httpx.Client(timeout=10.0) as client:
+            r = client.get(f"{OLLAMA_BASE}/api/ps")
+    except httpx.RequestError:
+        return []
+    if r.status_code != 200:
+        return []
+    try:
+        data = r.json()
+    except json.JSONDecodeError:
+        return []
+    raw = data.get("models")
+    if not isinstance(raw, list):
+        return []
+    names: list[str] = []
+    for item in raw:
+        if not isinstance(item, dict):
+            continue
+        name = item.get("model") or item.get("name")
+        if isinstance(name, str):
+            n = name.strip()
+            if n and n not in names:
+                names.append(n)
+    return names
+
+
+def _ollama_unload_model_via_generate(model: str) -> None:
+    """Ask Ollama to release ``model`` after a tiny generation (``keep_alive: 0`` unloads weights)."""
+    url = f"{OLLAMA_BASE}/api/generate"
+    payload: dict[str, Any] = {
+        "model": model,
+        "prompt": ".",
+        "stream": False,
+        "keep_alive": 0,
+        "options": {"num_predict": 1},
+    }
+    try:
+        with httpx.Client(timeout=120.0) as client:
+            r = client.post(url, json=payload)
+    except httpx.RequestError as e:
+        logger.warning("Ollama unload: could not reach %s for model=%s: %s", OLLAMA_BASE, model, e)
+        return
+    if r.status_code != 200:
+        logger.warning(
+            "Ollama unload: generate(%s) returned %s: %s",
+            model,
+            r.status_code,
+            (r.text or "")[:400],
+        )
+
+
+def free_vram_before_sdxl() -> None:
+    """Free CUDA cache and optionally swap Ollama LLMs out before SDXL loads (16 GB / shared VRAM)."""
+    import gc as _gc
+
+    _gc.collect()
+    try:
+        import torch as _torch
+    except ImportError:
+        _torch = None
+
+    if _torch is not None and _torch.cuda.is_available():
+        _torch.cuda.empty_cache()
+        _torch.cuda.synchronize()
+        logger.info("Freed CUDA allocator cache before local image generation")
+
+    if not OLLAMA_UNLOAD_BEFORE_SDXL:
+        return
+
+    loaded = _ollama_loaded_model_names_sync()
+    if not loaded:
+        logger.debug("Ollama /api/ps: no loaded models (or unreachable); skip LLM unload")
+        _gc.collect()
+        if _torch is not None and _torch.cuda.is_available():
+            _torch.cuda.empty_cache()
+        return
+
+    for name in loaded:
+        logger.info("Unloading Ollama model from GPU/RAM before SDXL: %s", name)
+        _ollama_unload_model_via_generate(name)
+
+    _gc.collect()
+    if _torch is not None and _torch.cuda.is_available():
+        _torch.cuda.empty_cache()
+
+
+def generate_image_task(
+    prompt: str,
+    *,
+    public_origin: str | None = None,
+    for_artist_mode: bool = False,
+) -> LocalImageResult:
+    """512×512 PNG using SDXL Turbo (``stabilityai/sdxl-turbo``); file ``static/images/gen_<uuid>.png``.
+
+    Uses ``num_inference_steps=SDXL_TURBO_NUM_INFERENCE_STEPS`` for speed. When ``for_artist_mode``,
+    assistant markdown includes a fenced code block with the exact prompt (Smart Copy).
+    """
+    text = (prompt or "").strip()
+    if not text:
+        raise HTTPException(status_code=400, detail="Prompt is empty")
+
+    try:
+        import torch
+        from PIL import Image
+    except ImportError as e:
+        raise HTTPException(
+            status_code=503,
+            detail="PyTorch and Pillow are required for image generation",
+        ) from e
+
+    STATIC_IMAGES_DIR.mkdir(parents=True, exist_ok=True)
+    fname = f"gen_{uuid.uuid4().hex}.png"
+    path = STATIC_IMAGES_DIR / fname
+
+    with _image_gen_lock:
+        # LLM + SDXL together often exceed 16 GB VRAM; clear CUDA cache and unload Ollama first.
+        free_vram_before_sdxl()
+        pipe = get_image_pipe()
+        with torch.inference_mode():
+            result = pipe(
+                prompt=text,
+                height=512,
+                width=512,
+                num_inference_steps=SDXL_TURBO_NUM_INFERENCE_STEPS,
+                guidance_scale=0.0,
+            )
+        image = result.images[0]
+
+    if image.size != (512, 512):
+        image = image.resize((512, 512), Image.Resampling.LANCZOS)
+
+    image.save(path, format="PNG")
+
+    url_path = f"/static/images/{fname}"
+    base = (public_origin or PUBLIC_BASE_URL or "http://127.0.0.1:8000").rstrip("/")
+    abs_url = f"{base}{url_path}"
+    if for_artist_mode:
+        md = (
+            "🎨 I've generated that image for you!\n\n"
+            f"```\n{text}\n```\n\n"
+            f"![Generated image]({abs_url})"
+        )
+    else:
+        md = (
+            "🎨 I've generated that image for you!\n\n"
+            f"![Generated image]({abs_url})"
+        )
+    return LocalImageResult(assistant_markdown=md, url_path=url_path)
+
+
 def _get_whisper_model():
     global _whisper_model
     with _whisper_lock:
@@ -321,6 +615,7 @@ async def lifespan(app: FastAPI):
     Base.metadata.create_all(bind=engine)
     migrate_sqlite_schema(engine)
     UPLOAD_DIR.mkdir(parents=True, exist_ok=True)
+    STATIC_IMAGES_DIR.mkdir(parents=True, exist_ok=True)
     rag_memory.CHROMA_PATH.mkdir(parents=True, exist_ok=True)
     seed_db = SessionLocal()
     try:
@@ -339,6 +634,10 @@ app.add_middleware(
     allow_headers=["*"],
 )
 app.mount("/uploads", StaticFiles(directory=str(UPLOAD_DIR)), name="uploads")
+# ``/static`` is mounted at the bottom of this file (after all routes) to avoid startup ordering issues.
+
+
+_ALLOWED_CHAT_MODES = frozenset({"flash", "brain", "ultimate", "artist"})
 
 
 class ChatRequest(BaseModel):
@@ -347,7 +646,10 @@ class ChatRequest(BaseModel):
     session_id: int | None = None
     folder_id: int | None = None
     attachment_filename: str | None = None
-    mode: str = Field(default="Brain")
+    mode: str = Field(
+        default="Brain",
+        description="Thinking mode: Flash, Brain, Ultimate, or Artist (Artist = SDXL-Turbo, no Ollama).",
+    )
 
     @field_validator("mode", mode="before")
     @classmethod
@@ -358,21 +660,35 @@ class ChatRequest(BaseModel):
         if not s:
             return "Brain"
         key = s.lower()
+        if key not in _ALLOWED_CHAT_MODES:
+            return "Brain"
         if key == "flash":
             return "Flash"
         if key == "ultimate":
             return "Ultimate"
-        if key == "brain":
-            return "Brain"
+        if key == "artist":
+            return "Artist"
         return "Brain"
 
 
+class ChatImagePayload(BaseModel):
+    """Structured image reference for clients (path is under this server, e.g. ``/static/images/...``)."""
+
+    type: Literal["image"] = "image"
+    url: str
+
+
 class ChatResponse(BaseModel):
+    """``type`` / ``url`` summarize image turns; ``image`` remains for structured clients."""
+
+    type: Literal["text", "image"] = "text"
+    url: str | None = None
     response: str
     model: str
     session_id: int
     used_mode: str
     generation_duration: float
+    image: ChatImagePayload | None = None
 
 
 class SessionOut(BaseModel):
@@ -567,13 +883,15 @@ def _persist_custom_options_after_save(
 
 def _normalize_last_used_mode(raw: str | None) -> str:
     key = (raw or "").strip().lower()
-    if key == "flash":
-        return "flash"
-    if key == "ultimate":
-        return "ultimate"
-    if key == "brain":
-        return "brain"
-    return "ultimate"
+    if key == ThinkingMode.FLASH.value:
+        return ThinkingMode.FLASH.value
+    if key == ThinkingMode.ULTIMATE.value:
+        return ThinkingMode.ULTIMATE.value
+    if key == ThinkingMode.BRAIN.value:
+        return ThinkingMode.BRAIN.value
+    if key == ThinkingMode.ARTIST.value:
+        return ThinkingMode.ARTIST.value
+    return ThinkingMode.ULTIMATE.value
 
 
 def _sync_response_style_column(row: SystemSettings) -> None:
@@ -637,6 +955,11 @@ def _master_system_prompt(row: SystemSettings) -> str:
         parts.append(
             "Use advanced technical terminology and skip basic explanations."
         )
+    parts.append(
+        "When the user asks for a prompt, code, terminal commands, or specific data, "
+        "you MUST enclose the core output inside Markdown code blocks (using triple backticks ```). "
+        "Keep conversational filler outside of these blocks."
+    )
     return "\n\n".join(parts)
 
 
@@ -688,6 +1011,52 @@ def _post_ollama_chat(
     if not isinstance(text, str):
         raise HTTPException(status_code=502, detail="Unexpected Ollama chat response")
     return text
+
+
+def _iter_ollama_chat_deltas(
+    model: str,
+    messages: list[dict],
+    *,
+    temperature: float,
+):
+    """Stream assistant token deltas from Ollama ``/api/chat`` (``stream: true``)."""
+    url = f"{OLLAMA_BASE}/api/chat"
+    payload: dict = {
+        "model": model,
+        "messages": messages,
+        "stream": True,
+        "options": _ollama_chat_options(temperature=temperature),
+    }
+    try:
+        with httpx.Client(timeout=None) as client:
+            with client.stream("POST", url, json=payload) as r:
+                if r.status_code != 200:
+                    body = r.read().decode(errors="replace")
+                    raise HTTPException(
+                        status_code=502,
+                        detail=f"Ollama error {r.status_code}: {body[:2000]}",
+                    )
+                for line in r.iter_lines():
+                    if not line:
+                        continue
+                    try:
+                        data = json.loads(line)
+                    except json.JSONDecodeError:
+                        continue
+                    if data.get("done") is True:
+                        break
+                    msg = data.get("message")
+                    if isinstance(msg, dict):
+                        piece = msg.get("content")
+                        if isinstance(piece, str) and piece:
+                            yield piece
+    except HTTPException:
+        raise
+    except httpx.RequestError as e:
+        raise HTTPException(
+            status_code=502,
+            detail=f"Could not reach Ollama at {OLLAMA_BASE}: {e}",
+        ) from e
 
 
 def _post_ollama_generate_text(
@@ -776,18 +1145,22 @@ def _bg_auto_name_session(session_id: int, user_text: str) -> None:
 
 def _thinking_mode_key(mode: str) -> str:
     key = (mode or "").strip().lower()
-    if key == "flash":
-        return "flash"
-    if key == "ultimate":
-        return "ultimate"
-    return "brain"
+    if key == ThinkingMode.FLASH.value:
+        return ThinkingMode.FLASH.value
+    if key == ThinkingMode.ULTIMATE.value:
+        return ThinkingMode.ULTIMATE.value
+    if key == ThinkingMode.ARTIST.value:
+        return ThinkingMode.ARTIST.value
+    return ThinkingMode.BRAIN.value
 
 
 def _model_for_thinking_mode(mode_key: str) -> str:
-    if mode_key == "flash":
+    if mode_key == ThinkingMode.FLASH.value:
         return OLLAMA_MODEL_FLASH
-    if mode_key == "ultimate":
+    if mode_key == ThinkingMode.ULTIMATE.value:
         return OLLAMA_MODEL_ULTIMATE
+    if mode_key == ThinkingMode.ARTIST.value:
+        return OLLAMA_MODEL_BRAIN
     return OLLAMA_MODEL_BRAIN
 
 
@@ -1200,12 +1573,61 @@ def delete_session(
     return Response(status_code=204)
 
 
-@app.post("/chat", response_model=ChatResponse)
-def chat(
+@dataclass(frozen=True)
+class _PreparedChat:
+    """Shared setup for ``/chat`` and ``/chat/stream`` (Ollama or local image branch)."""
+
+    session: ChatSession
+    stored_user_content: str
+    attachment_stored: str | None
+    model: str
+    mode_key: str
+    prior: list
+    image_b64: str | None
+    branch_local_image: bool
+    local_image_outcome: LocalImageResult | None
+    local_gen_seconds: float | None
+    ollama_messages: list[dict] | None
+    sys_settings: SystemSettings | None
+    #: When ``mode`` is Artist and SDXL fails, surface this text instead of raising.
+    artist_fallback_message: str | None = None
+
+
+def _save_chat_turn_messages(
+    db: OrmSession,
+    *,
+    session_id: int,
+    stored_user_content: str,
+    attachment_stored: str | None,
+    text: str,
+    mode_key: str,
+    generation_duration: float,
+    label: str,
+) -> None:
+    user_msg = Message(
+        session_id=session_id,
+        role=ROLE_USER,
+        content=stored_user_content,
+        attachment_path=attachment_stored,
+    )
+    assistant_msg = Message(
+        session_id=session_id,
+        role=ROLE_ASSISTANT,
+        content=text,
+        used_mode=mode_key,
+        generation_duration=generation_duration,
+    )
+    db.add(user_msg)
+    db.add(assistant_msg)
+    _commit_or_http_500(db, label)
+    logger.info("Saved user+assistant messages for session_id=%s", session_id)
+
+
+def _prepare_chat(
+    request: Request,
     body: ChatRequest,
-    background_tasks: BackgroundTasks,
-    db: OrmSession = Depends(get_db),
-) -> ChatResponse:
+    db: OrmSession,
+) -> _PreparedChat:
     attachment_stored = _safe_upload_basename(body.attachment_filename)
     if not body.prompt.strip() and not attachment_stored:
         raise HTTPException(
@@ -1214,7 +1636,7 @@ def chat(
         )
 
     logger.info(
-        "Incoming request: POST /chat (client session_id=%r, prompt_len=%d, attachment=%r, mode=%r)",
+        "Incoming request: chat prepare (session_id=%r, prompt_len=%d, attachment=%r, mode=%r)",
         body.session_id,
         len(body.prompt),
         attachment_stored,
@@ -1232,11 +1654,9 @@ def chat(
             image_b64 = base64.standard_b64encode(path.read_bytes()).decode("ascii")
             if not stored_user_content:
                 stored_user_content = "Describe this image."
-            # Vision turn: llava (or OLLAMA_VISION_MODEL / client vision model), never a plain text LLM.
             model = _vision_model_for_image(body.model)
             logger.info("/chat vision turn model=%s attachment=%s", model, attachment_stored)
         elif kind == "text_context":
-            # Text/code/csv: inject file body into the user message; use default text model (e.g. llama3.2).
             extracted = _read_text_for_context(path, max_chars=MAX_CONTEXT_CHARS)
             ctx_block = (
                 f"--- Context (from `{attachment_stored}`) ---\n{extracted}"
@@ -1267,7 +1687,6 @@ def chat(
             model = body.model or DEFAULT_MODEL
 
     mode_key = _thinking_mode_key(body.mode)
-    # Per-mode text models (vision turns keep the vision-capable model above).
     if image_b64 is None:
         model = _model_for_thinking_mode(mode_key)
 
@@ -1298,6 +1717,112 @@ def chat(
     )
 
     prior = _last_messages_for_context(db, session.id, limit=CONTEXT_MESSAGE_LIMIT)
+
+    # Artist mode (``body.mode == "Artist"`` after validation): SDXL only, no Ollama.
+    # Runs before keyword-based image routing so explicit mode wins over prompt text.
+    if image_b64 is None and mode_key == ThinkingMode.ARTIST.value:
+        img_prompt = (body.prompt or "").strip() or (stored_user_content or "").strip()
+        gen_t0 = time.perf_counter()
+        try:
+            outcome = generate_image_task(
+                img_prompt,
+                public_origin=str(request.base_url).rstrip("/"),
+                for_artist_mode=True,
+            )
+        except HTTPException as e:
+            d = e.detail
+            detail = d if isinstance(d, str) else str(d)
+            friendly = (
+                "I couldn't generate an image right now. "
+                f"{detail}"
+            )
+            logger.warning("Artist mode SDXL: %s", detail)
+            return _PreparedChat(
+                session=session,
+                stored_user_content=stored_user_content,
+                attachment_stored=attachment_stored,
+                model="sdxl-turbo",
+                mode_key=mode_key,
+                prior=prior,
+                image_b64=image_b64,
+                branch_local_image=False,
+                local_image_outcome=None,
+                local_gen_seconds=None,
+                ollama_messages=None,
+                sys_settings=None,
+                artist_fallback_message=friendly,
+            )
+        except Exception:
+            logger.exception("Artist mode: SDXL generation failed")
+            friendly = (
+                "I couldn't generate an image — the image worker encountered an error. "
+                "Try again shortly, or check that GPU drivers and diffusers/torch are installed."
+            )
+            return _PreparedChat(
+                session=session,
+                stored_user_content=stored_user_content,
+                attachment_stored=attachment_stored,
+                model="sdxl-turbo",
+                mode_key=mode_key,
+                prior=prior,
+                image_b64=image_b64,
+                branch_local_image=False,
+                local_image_outcome=None,
+                local_gen_seconds=None,
+                ollama_messages=None,
+                sys_settings=None,
+                artist_fallback_message=friendly,
+            )
+        generation_duration = round(time.perf_counter() - gen_t0, 6)
+        return _PreparedChat(
+            session=session,
+            stored_user_content=stored_user_content,
+            attachment_stored=attachment_stored,
+            model=CHAT_IMAGE_MODEL_SDXL_TURBO,
+            mode_key=mode_key,
+            prior=prior,
+            image_b64=image_b64,
+            branch_local_image=True,
+            local_image_outcome=outcome,
+            local_gen_seconds=generation_duration,
+            ollama_messages=None,
+            sys_settings=None,
+        )
+
+    # Image routing uses the user's ``prompt`` field only (see module note above).
+    _router_prompt = (body.prompt or "").strip()
+    _wants_image = image_b64 is None and _prompt_requests_local_image(_router_prompt)
+    if image_b64 is None:
+        logger.info(
+            "/chat image-router: wants_image=%s prompt_len=%d preview=%r",
+            _wants_image,
+            len(_router_prompt),
+            _router_prompt[:120] + ("…" if len(_router_prompt) > 120 else ""),
+        )
+    if _wants_image:
+        logger.info("Prompt router: SDXL local image generation session_id=%s", session.id)
+        gen_t0 = time.perf_counter()
+        outcome = generate_image_task(
+            body.prompt.strip(),
+            public_origin=str(request.base_url).rstrip("/"),
+        )
+        generation_duration = round(time.perf_counter() - gen_t0, 6)
+        return _PreparedChat(
+            session=session,
+            stored_user_content=stored_user_content,
+            attachment_stored=attachment_stored,
+            model="local-image-gen",
+            mode_key=mode_key,
+            prior=prior,
+            image_b64=image_b64,
+            branch_local_image=True,
+            local_image_outcome=outcome,
+            local_gen_seconds=generation_duration,
+            ollama_messages=None,
+            sys_settings=None,
+            artist_fallback_message=None,
+        )
+
     sys_settings = _get_system_settings_singleton(db)
     master_system = _master_system_prompt(sys_settings)
 
@@ -1312,12 +1837,14 @@ def chat(
             f"--- Context (retrieved memory) ---\n{rag_context}"
         )
 
-    if mode_key == "flash":
+    if mode_key == ThinkingMode.FLASH.value:
         system_injection = f"{system_injection}\n\n{MODE_FLASH_INSTRUCTION}"
-    elif mode_key == "brain":
+    elif mode_key == ThinkingMode.BRAIN.value:
         system_injection = f"{system_injection}\n\n{MODE_BRAIN_INSTRUCTION}"
-    elif mode_key == "ultimate":
+    elif mode_key == ThinkingMode.ULTIMATE.value:
         system_injection = f"{system_injection}\n\n{MODE_ULTIMATE_INSTRUCTION}"
+    elif mode_key == ThinkingMode.ARTIST.value:
+        system_injection = f"{system_injection}\n\n{MODE_ARTIST_INSTRUCTION}"
 
     history_messages: list[dict] = [
         {"role": m.role, "content": m.content}
@@ -1335,55 +1862,301 @@ def chat(
         *history_messages,
         user_payload,
     ]
+    return _PreparedChat(
+        session=session,
+        stored_user_content=stored_user_content,
+        attachment_stored=attachment_stored,
+        model=model,
+        mode_key=mode_key,
+        prior=prior,
+        image_b64=image_b64,
+        branch_local_image=False,
+        local_image_outcome=None,
+        local_gen_seconds=None,
+        ollama_messages=ollama_messages,
+        sys_settings=sys_settings,
+        artist_fallback_message=None,
+    )
+
+
+@app.post("/chat", response_model=ChatResponse)
+def chat(
+    request: Request,
+    body: ChatRequest,
+    background_tasks: BackgroundTasks,
+    db: OrmSession = Depends(get_db),
+) -> ChatResponse:
+    """Non-streaming chat. Image prompts (``draw`` / ``generate image`` in the text) are handled in
+    [_prepare_chat] before any Ollama call; see [generate_image_task] and [get_image_pipe]."""
+    p = _prepare_chat(request, body, db)
+
+    # Explicit Artist mode: SDXL path or graceful text on failure (no Ollama).
+    if body.mode == "Artist" and p.artist_fallback_message is not None:
+        _save_chat_turn_messages(
+            db,
+            session_id=p.session.id,
+            stored_user_content=p.stored_user_content,
+            attachment_stored=p.attachment_stored,
+            text=p.artist_fallback_message,
+            mode_key=p.mode_key,
+            generation_duration=0.0,
+            label="chat save user+assistant (Artist SDXL fallback)",
+        )
+        if len(p.prior) == 0:
+            background_tasks.add_task(
+                _bg_auto_name_session, p.session.id, p.stored_user_content
+            )
+        return ChatResponse(
+            type="text",
+            url=None,
+            response=p.artist_fallback_message,
+            model=p.model,
+            session_id=p.session.id,
+            used_mode=p.mode_key,
+            generation_duration=0.0,
+        )
+
+    if p.branch_local_image:
+        assert p.local_image_outcome is not None and p.local_gen_seconds is not None
+        text = p.local_image_outcome.assistant_markdown
+        _save_chat_turn_messages(
+            db,
+            session_id=p.session.id,
+            stored_user_content=p.stored_user_content,
+            attachment_stored=p.attachment_stored,
+            text=text,
+            mode_key=p.mode_key,
+            generation_duration=p.local_gen_seconds,
+            label="chat save user+assistant messages (local image)",
+        )
+        if len(p.prior) == 0:
+            background_tasks.add_task(
+                _bg_auto_name_session, p.session.id, p.stored_user_content
+            )
+        up = p.local_image_outcome.url_path
+        return ChatResponse(
+            type="image",
+            url=up,
+            response=text,
+            model=p.model,
+            session_id=p.session.id,
+            used_mode=p.mode_key,
+            generation_duration=p.local_gen_seconds,
+            image=ChatImagePayload(url=up),
+        )
+
+    assert p.ollama_messages is not None and p.sys_settings is not None
     gen_t0 = time.perf_counter()
     text = _post_ollama_chat(
-        model,
-        ollama_messages,
-        temperature=sys_settings.temperature,
+        p.model,
+        p.ollama_messages,
+        temperature=p.sys_settings.temperature,
     )
     generation_duration = round(time.perf_counter() - gen_t0, 6)
-    if mode_key == "ultimate":
+    if p.mode_key == "ultimate":
         logger.info("/chat mode=ultimate: single Ollama call done (len=%d)", len(text))
 
-    if image_b64 is not None:
+    if p.image_b64 is not None:
         rest = text.lstrip()
         if not rest.startswith(VISION_IMAGE_REPLY_PREAMBLE):
             text = f"{VISION_IMAGE_REPLY_PREAMBLE}\n\n{rest}"
 
-    user_msg = Message(
-        session_id=session.id,
-        role=ROLE_USER,
-        content=stored_user_content,
-        attachment_path=attachment_stored,
-    )
-    assistant_msg = Message(
-        session_id=session.id,
-        role=ROLE_ASSISTANT,
-        content=text,
-        used_mode=mode_key,
+    _save_chat_turn_messages(
+        db,
+        session_id=p.session.id,
+        stored_user_content=p.stored_user_content,
+        attachment_stored=p.attachment_stored,
+        text=text,
+        mode_key=p.mode_key,
         generation_duration=generation_duration,
-    )
-    db.add(user_msg)
-    db.add(assistant_msg)
-    _commit_or_http_500(db, "chat save user+assistant messages")
-    logger.info(
-        "Successfully saved user and assistant messages to DB for session_id=%s",
-        session.id,
+        label="chat save user+assistant messages",
     )
 
-    if len(prior) == 0:
-        background_tasks.add_task(_bg_auto_name_session, session.id, stored_user_content)
+    if len(p.prior) == 0:
+        background_tasks.add_task(
+            _bg_auto_name_session, p.session.id, p.stored_user_content
+        )
 
     return ChatResponse(
+        type="text",
+        url=None,
         response=text,
-        model=model,
-        session_id=session.id,
-        used_mode=mode_key,
+        model=p.model,
+        session_id=p.session.id,
+        used_mode=p.mode_key,
         generation_duration=generation_duration,
     )
+
+
+@app.post("/chat/stream")
+def chat_stream(
+    request: Request,
+    body: ChatRequest,
+    background_tasks: BackgroundTasks,
+    db: OrmSession = Depends(get_db),
+) -> StreamingResponse:
+    """SSE stream: ``data: {"delta": "..."}`` tokens, then ``data: {"done": true, ...}`` matching [ChatResponse].
+
+    Keeps the HTTP connection busy so proxies and middleboxes are less likely to idle-drop long runs.
+    """
+    p = _prepare_chat(request, body, db)
+
+    if body.mode == "Artist" and p.artist_fallback_message is not None:
+        _save_chat_turn_messages(
+            db,
+            session_id=p.session.id,
+            stored_user_content=p.stored_user_content,
+            attachment_stored=p.attachment_stored,
+            text=p.artist_fallback_message,
+            mode_key=p.mode_key,
+            generation_duration=0.0,
+            label="chat stream save (Artist SDXL fallback)",
+        )
+        if len(p.prior) == 0:
+            background_tasks.add_task(
+                _bg_auto_name_session, p.session.id, p.stored_user_content
+            )
+        payload = ChatResponse(
+            type="text",
+            url=None,
+            response=p.artist_fallback_message,
+            model=p.model,
+            session_id=p.session.id,
+            used_mode=p.mode_key,
+            generation_duration=0.0,
+        ).model_dump(mode="json")
+
+        def artist_fallback_once():
+            yield f"data: {json.dumps({'done': True, **payload})}\n\n".encode(
+                "utf-8",
+            )
+
+        return StreamingResponse(
+            artist_fallback_once(),
+            media_type="text/event-stream",
+        )
+
+    if p.branch_local_image:
+        assert p.local_image_outcome is not None and p.local_gen_seconds is not None
+        text = p.local_image_outcome.assistant_markdown
+        _save_chat_turn_messages(
+            db,
+            session_id=p.session.id,
+            stored_user_content=p.stored_user_content,
+            attachment_stored=p.attachment_stored,
+            text=text,
+            mode_key=p.mode_key,
+            generation_duration=p.local_gen_seconds,
+            label="chat save (local image stream)",
+        )
+        if len(p.prior) == 0:
+            background_tasks.add_task(
+                _bg_auto_name_session, p.session.id, p.stored_user_content
+            )
+        _up = p.local_image_outcome.url_path
+        payload = ChatResponse(
+            type="image",
+            url=_up,
+            response=text,
+            model=p.model,
+            session_id=p.session.id,
+            used_mode=p.mode_key,
+            generation_duration=p.local_gen_seconds,
+            image=ChatImagePayload(url=_up),
+        ).model_dump(mode="json")
+
+        def local_once():
+            yield f"data: {json.dumps({'done': True, **payload})}\n\n".encode(
+                "utf-8"
+            )
+
+        return StreamingResponse(local_once(), media_type="text/event-stream")
+
+    assert p.ollama_messages is not None and p.sys_settings is not None
+    sid = p.session.id
+    stored = p.stored_user_content
+    att = p.attachment_stored
+    prior_n = len(p.prior)
+    mode_key = p.mode_key
+    ollama_model = p.model
+    msgs = p.ollama_messages
+    temp = p.sys_settings.temperature
+    image_b64 = p.image_b64
+
+    def event_gen():
+        pieces: list[str] = []
+        gen_t0 = time.perf_counter()
+        try:
+            for delta in _iter_ollama_chat_deltas(
+                ollama_model,
+                msgs,
+                temperature=temp,
+            ):
+                pieces.append(delta)
+                yield f"data: {json.dumps({'delta': delta})}\n\n".encode("utf-8")
+        except HTTPException as e:
+            err_detail = e.detail if isinstance(e.detail, str) else str(e.detail)
+            yield f"data: {json.dumps({'done': True, 'error': err_detail})}\n\n".encode(
+                "utf-8"
+            )
+            return
+
+        text = "".join(pieces)
+        generation_duration = round(time.perf_counter() - gen_t0, 6)
+        if mode_key == "ultimate":
+            logger.info(
+                "/chat/stream mode=ultimate: stream done (len=%d)", len(text)
+            )
+        if image_b64 is not None:
+            rest = text.lstrip()
+            if not rest.startswith(VISION_IMAGE_REPLY_PREAMBLE):
+                text = f"{VISION_IMAGE_REPLY_PREAMBLE}\n\n{rest}"
+
+        dbw = SessionLocal()
+        try:
+            _save_chat_turn_messages(
+                dbw,
+                session_id=sid,
+                stored_user_content=stored,
+                attachment_stored=att,
+                text=text,
+                mode_key=mode_key,
+                generation_duration=generation_duration,
+                label="chat save user+assistant messages (stream)",
+            )
+        finally:
+            dbw.close()
+
+        if prior_n == 0:
+            background_tasks.add_task(_bg_auto_name_session, sid, stored)
+
+        final = ChatResponse(
+            type="text",
+            url=None,
+            response=text,
+            model=ollama_model,
+            session_id=sid,
+            used_mode=mode_key,
+            generation_duration=generation_duration,
+        ).model_dump(mode="json")
+        yield f"data: {json.dumps({'done': True, **final})}\n\n".encode("utf-8")
+
+    return StreamingResponse(event_gen(), media_type="text/event-stream")
+
+
+if not STATIC_DIR.is_dir():
+    os.makedirs(STATIC_DIR, exist_ok=True)
+if not STATIC_IMAGES_DIR.is_dir():
+    os.makedirs(STATIC_IMAGES_DIR, exist_ok=True)
+app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
 
 
 if __name__ == "__main__":
     import uvicorn
 
-    uvicorn.run(app, host="0.0.0.0", port=8000)
+    uvicorn.run(
+        app,
+        host="0.0.0.0",
+        port=8000,
+        timeout_keep_alive=600,
+    )

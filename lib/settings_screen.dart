@@ -7,6 +7,7 @@ import 'package:provider/provider.dart';
 
 import 'api_config.dart';
 import 'chat_state.dart';
+import 'json_utils.dart';
 import 'settings_dropdowns_notifier.dart';
 import 'settings_system_prompt_presets.dart';
 
@@ -107,24 +108,28 @@ class _SettingsScreenState extends State<SettingsScreen> {
 
       final resOptions = results[1];
       if (resOptions.statusCode == 200) {
-        final om = jsonDecode(resOptions.body) as Map<String, dynamic>;
-        final r = om['roles'] as List<dynamic>?;
-        final d = om['domains'] as List<dynamic>?;
-        final c = om['characters'] as List<dynamic>?;
-        final sp = om['system_prompt_bodies'] as List<dynamic>?;
-        if (r != null) {
-          roles = r.map((e) => '$e').toList();
-        }
-        if (d != null) {
-          domains = d.map((e) => '$e').toList();
-        }
-        if (c != null) {
-          tones = c.map((e) => '$e').toList();
-        }
-        if (sp != null) {
-          systemPromptOpts = _mergeSystemPromptDropdownValues(
-            sp.map((e) => '$e').toList(),
-          );
+        final om = tryDecodeJsonObject(resOptions.body);
+        if (om == null) {
+          // Skip merging options; main settings may still load.
+        } else {
+          final r = om['roles'] as List<dynamic>?;
+          final d = om['domains'] as List<dynamic>?;
+          final c = om['characters'] as List<dynamic>?;
+          final sp = om['system_prompt_bodies'] as List<dynamic>?;
+          if (r != null) {
+            roles = r.map((e) => '$e').toList();
+          }
+          if (d != null) {
+            domains = d.map((e) => '$e').toList();
+          }
+          if (c != null) {
+            tones = c.map((e) => '$e').toList();
+          }
+          if (sp != null) {
+            systemPromptOpts = _mergeSystemPromptDropdownValues(
+              sp.map((e) => '$e').toList(),
+            );
+          }
         }
       }
 
@@ -137,31 +142,35 @@ class _SettingsScreenState extends State<SettingsScreen> {
 
       final res = results[0];
       if (res.statusCode == 200 && mounted) {
-        final m = jsonDecode(res.body) as Map<String, dynamic>;
-        _nameCtrl.text = m['ai_name'] as String? ?? '';
-        _systemPromptCtrl.text = m['system_prompt'] as String? ?? '';
-        _temperature = (m['temperature'] as num?)?.toDouble().clamp(0.0, 2.0) ??
-            0.7;
-        _strictMode = m['strict_mode'] as bool? ?? false;
-        _expertiseLevel = (m['expertise_level'] as num?)?.round().clamp(1, 10) ??
-            5;
-        _lastUsedMode = ChatState.normalizeMode(
-          m['last_used_mode'] as String?,
-        );
+        final m = tryDecodeJsonObject(res.body);
+        if (m == null) {
+          context.read<ChatState>().markBackendDisconnected();
+        } else {
+          _nameCtrl.text = m['ai_name'] as String? ?? '';
+          _systemPromptCtrl.text = m['system_prompt'] as String? ?? '';
+          _temperature =
+              (m['temperature'] as num?)?.toDouble().clamp(0.0, 2.0) ?? 0.7;
+          _strictMode = m['strict_mode'] as bool? ?? false;
+          _expertiseLevel =
+              (m['expertise_level'] as num?)?.round().clamp(1, 10) ?? 5;
+          _lastUsedMode = ChatState.normalizeMode(
+            m['last_used_mode'] as String?,
+          );
 
-        final dd = context.read<SettingsDropdownsNotifier>();
-        final role = m['ai_role'] as String? ?? kRolePresets.first;
-        dd.applyRoleFromStored(role, _roleCustomCtrl, roles);
-        final domain = m['ai_domain'] as String? ?? kDomainPresets.first;
-        dd.applyDomainFromStored(domain, _domainCustomCtrl, domains);
-        final tone = m['ai_character'] as String? ?? kTonePresets.first;
-        dd.applyToneFromStored(tone, _toneCustomCtrl, tones);
-        dd.applySystemPromptFromStored(
-          _systemPromptCtrl.text,
-          _systemPromptCtrl,
-          systemPromptOpts,
-        );
-        context.read<ChatState>().applySettingsPayload(m);
+          final dd = context.read<SettingsDropdownsNotifier>();
+          final role = m['ai_role'] as String? ?? kRolePresets.first;
+          dd.applyRoleFromStored(role, _roleCustomCtrl, roles);
+          final domain = m['ai_domain'] as String? ?? kDomainPresets.first;
+          dd.applyDomainFromStored(domain, _domainCustomCtrl, domains);
+          final tone = m['ai_character'] as String? ?? kTonePresets.first;
+          dd.applyToneFromStored(tone, _toneCustomCtrl, tones);
+          dd.applySystemPromptFromStored(
+            _systemPromptCtrl.text,
+            _systemPromptCtrl,
+            systemPromptOpts,
+          );
+          context.read<ChatState>().applySettingsPayload(m);
+        }
       } else if (mounted) {
         context.read<ChatState>().markBackendDisconnected();
       }
@@ -272,10 +281,10 @@ class _SettingsScreenState extends State<SettingsScreen> {
         return;
       }
       if (res.statusCode == 200) {
-        try {
-          final m = jsonDecode(res.body) as Map<String, dynamic>;
+        final m = tryDecodeJsonObject(res.body);
+        if (m != null) {
           context.read<ChatState>().applySettingsPayload(m);
-        } catch (_) {}
+        }
         ScaffoldMessenger.of(context).showSnackBar(
           const SnackBar(
             content: Text('Settings saved'),
