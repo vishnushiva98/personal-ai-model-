@@ -17,17 +17,19 @@ import 'package:speech_to_text/speech_recognition_result.dart';
 import 'package:speech_to_text/speech_to_text.dart';
 
 import 'api_config.dart';
+import 'api_dio.dart';
+import 'json_utils.dart';
 import 'app_sidebar.dart';
 import 'assistant_markdown.dart';
 import 'chat_models.dart';
 import 'chat_state.dart';
+import 'message_bubble.dart';
 import 'settings_dropdowns_notifier.dart';
 import 'settings_screen.dart';
 
 const _prefTtsMuted = 'prefs_tts_muted';
 const _prefAutoRead = 'prefs_auto_read_responses';
 
-String get _chatUrl => '$kApiBase/chat';
 String get _settingsUrl => '$kApiBase/settings';
 String get _foldersUrl => '$kApiBase/folders';
 String get _uploadUrl => '$kApiBase/upload';
@@ -37,6 +39,60 @@ String _sessionMoveUrl(int id) => '$kApiBase/sessions/$id/move';
 
 String _uploadsPublicUrl(String filename) =>
     '$kApiBase/uploads/${Uri.encodeComponent(filename)}';
+
+String? _absoluteApiUrl(String? pathOrUrl) {
+  if (pathOrUrl == null || pathOrUrl.isEmpty) {
+    return null;
+  }
+  final s = pathOrUrl.trim();
+  if (s.startsWith('http://') || s.startsWith('https://')) {
+    return s;
+  }
+  if (s.startsWith('/')) {
+    return '$kApiBase$s';
+  }
+  return '$kApiBase/$s';
+}
+
+/// First markdown image `![](url)` in [content], or null.
+String? _firstMarkdownImageUrl(String content) {
+  final m = RegExp(r'!\[[^\]]*\]\(([^)]+)\)').firstMatch(content);
+  return m?.group(1)?.trim();
+}
+
+(MessageType messageType, String? imageUrl) _inferAssistantVisualFromHistory(
+  String role,
+  String content,
+) {
+  if (role != 'assistant') {
+    return (MessageType.text, null);
+  }
+  final raw = _firstMarkdownImageUrl(content);
+  if (raw == null || raw.isEmpty) {
+    return (MessageType.text, null);
+  }
+  return (MessageType.image, _absoluteApiUrl(raw));
+}
+
+(MessageType messageType, String? imageUrl) _parseChatResponseVisual(
+  Map<String, dynamic> map,
+) {
+  final topType = map['type'] as String?;
+  final topUrl = map['url'] as String?;
+  if (topType == 'image' && topUrl != null && topUrl.isNotEmpty) {
+    return (MessageType.image, _absoluteApiUrl(topUrl));
+  }
+  final raw = map['image'];
+  if (raw is! Map) {
+    return (MessageType.text, null);
+  }
+  final t = raw['type'] as String?;
+  final u = raw['url'] as String?;
+  if (t != 'image' || u == null || u.isEmpty) {
+    return (MessageType.text, null);
+  }
+  return (MessageType.image, _absoluteApiUrl(u));
+}
 
 bool _filenameLooksLikeImage(String name) {
   final lower = name.toLowerCase();
@@ -67,6 +123,10 @@ IconData _attachmentIconForFilename(String name) {
     return Icons.article_outlined;
   }
   return Icons.attach_file;
+}
+
+bool _promptContainsDrawForImageWorker(String prompt) {
+  return prompt.toLowerCase().contains('draw');
 }
 
 String _defaultAttachmentBubbleText(String filename) {
@@ -131,41 +191,6 @@ String _plainTextForAssistantSpeech(String text) {
   return s;
 }
 
-class _ChatMessage {
-  _ChatMessage({
-    required this.text,
-    required this.isUser,
-    this.isError = false,
-    this.attachmentUrl,
-    this.attachmentName,
-    this.attachmentLocalFile,
-    this.usedMode,
-    this.generationSeconds,
-  });
-
-  final String text;
-  final bool isUser;
-  final bool isError;
-
-  /// Public URL under `/uploads/...` when this turn included an attachment.
-  final String? attachmentUrl;
-
-  /// Original filename (for PDF label / errors).
-  final String? attachmentName;
-
-  /// Local file for [Image.file] (picked image or cached download from history).
-  final File? attachmentLocalFile;
-
-  /// Thinking mode for this assistant turn (`flash` / `brain` / `ultimate`).
-  final String? usedMode;
-
-  /// Server-measured Ollama generation time in seconds (assistant only).
-  final double? generationSeconds;
-
-  bool get hasAttachment =>
-      attachmentUrl != null && attachmentUrl!.isNotEmpty;
-}
-
 String _perfCaptionLabel(String? mode) {
   if (mode == null || mode.isEmpty) {
     return '';
@@ -174,6 +199,7 @@ String _perfCaptionLabel(String? mode) {
   if (k == 'flash') return 'Flash';
   if (k == 'brain') return 'Brain';
   if (k == 'ultimate') return 'Ultimate';
+  if (k == 'artist') return 'Artist';
   return mode;
 }
 
@@ -186,6 +212,8 @@ String _thinkingModeEmoji(String? mode) {
       return '💎';
     case 'brain':
       return '🧠';
+    case 'artist':
+      return '🎨';
     default:
       return '🧠';
   }
@@ -202,7 +230,7 @@ String _formatGenerationDurationSeconds(double? sec) {
 }
 
 /// e.g. `⚡ Flash • 1.2s` — empty if no metadata.
-String _aiBubblePerfLine(_ChatMessage m) {
+String _aiBubblePerfLine(ChatMessage m) {
   final modeLabel = (m.usedMode != null && m.usedMode!.isNotEmpty)
       ? '${_thinkingModeEmoji(m.usedMode)} ${_perfCaptionLabel(m.usedMode)}'
       : '';
@@ -237,7 +265,7 @@ class _ChatScreenState extends State<ChatScreen> with TickerProviderStateMixin {
   bool _userScrolledAwayFromBottom = false;
   static const double _kScrollPinPixels = 100;
   Timer? _generationScrollTicker;
-  final List<_ChatMessage> _messages = [];
+  final List<ChatMessage> _messages = [];
   final List<Folder> _folders = [];
   final List<Session> _unfiledSessions = [];
   bool _sending = false;
@@ -269,6 +297,13 @@ class _ChatScreenState extends State<ChatScreen> with TickerProviderStateMixin {
 
   bool get _pendingSlotsUploading =>
       _pendingAttachments.any((e) => e.uploading);
+
+  /// While a draw- or Artist-mode image placeholder is the last bubble, skip the extra typing row.
+  bool get _suppressTypingForImagePlaceholder =>
+      _messages.isNotEmpty &&
+      !_messages.last.isUser &&
+      _messages.last.isGenerating &&
+      (_messages.last.pendingImageWorker || _messages.last.pendingArtistMode);
 
   bool get _dropTargetEnabled =>
       !kIsWeb &&
@@ -353,8 +388,12 @@ class _ChatScreenState extends State<ChatScreen> with TickerProviderStateMixin {
         chat.markBackendDisconnected();
         return;
       }
-      final m = jsonDecode(res.body) as Map<String, dynamic>;
+      final m = tryDecodeJsonObject(res.body);
       if (!mounted) {
+        return;
+      }
+      if (m == null) {
+        chat.markBackendDisconnected();
         return;
       }
       chat.applySettingsPayload(m);
@@ -381,20 +420,14 @@ class _ChatScreenState extends State<ChatScreen> with TickerProviderStateMixin {
   Future<void> _loadVoicePreferences() async {
     final p = await SharedPreferences.getInstance();
     if (!mounted) return;
+    final muted = p.getBool(_prefTtsMuted) ?? false;
     setState(() {
-      _ttsMuted = p.getBool(_prefTtsMuted) ?? false;
+      _ttsMuted = muted;
       _autoReadResponses = p.getBool(_prefAutoRead) ?? true;
     });
-  }
-
-  Future<void> _persistTtsMuted() async {
-    final p = await SharedPreferences.getInstance();
-    await p.setBool(_prefTtsMuted, _ttsMuted);
-  }
-
-  Future<void> _persistAutoRead() async {
-    final p = await SharedPreferences.getInstance();
-    await p.setBool(_prefAutoRead, _autoReadResponses);
+    if (muted) {
+      unawaited(_tts.stop());
+    }
   }
 
   Future<File?> _cacheAttachmentFromUrl(String url, String? basename) async {
@@ -423,7 +456,7 @@ class _ChatScreenState extends State<ChatScreen> with TickerProviderStateMixin {
     }
   }
 
-  Future<void> _hydrateMessageLocalImage(int index, _ChatMessage msg) async {
+  Future<void> _hydrateMessageLocalImage(int index, ChatMessage msg) async {
     if (!msg.isUser ||
         !msg.hasAttachment ||
         !_filenameLooksLikeImage(msg.attachmentName ?? '')) {
@@ -448,10 +481,12 @@ class _ChatScreenState extends State<ChatScreen> with TickerProviderStateMixin {
       return;
     }
     setState(() {
-      _messages[index] = _ChatMessage(
+      _messages[index] = ChatMessage(
         text: current.text,
         isUser: current.isUser,
         isError: current.isError,
+        messageType: current.messageType,
+        imageUrl: current.imageUrl,
         attachmentUrl: current.attachmentUrl,
         attachmentName: current.attachmentName,
         attachmentLocalFile: file,
@@ -466,6 +501,14 @@ class _ChatScreenState extends State<ChatScreen> with TickerProviderStateMixin {
       await _tts.setLanguage('en-US');
       await _tts.setSpeechRate(0.48);
     } catch (_) {}
+    // Windows/SAPI + speech_to_text can emit empty JSON callbacks during init; a short delay
+    // reduces "Unable to parse JSON — document is empty" log spam and stuck-key races.
+    if (!kIsWeb && defaultTargetPlatform == TargetPlatform.windows) {
+      await Future<void>.delayed(const Duration(milliseconds: 450));
+      if (!mounted) {
+        return;
+      }
+    }
     final ok = await _speech.initialize(
       onStatus: (status) {
         if (!mounted) return;
@@ -483,19 +526,6 @@ class _ChatScreenState extends State<ChatScreen> with TickerProviderStateMixin {
       },
     );
     if (mounted) setState(() => _speechAvailable = ok);
-  }
-
-  void _onTtsMutedChanged(bool muted) {
-    setState(() => _ttsMuted = muted);
-    if (muted) {
-      unawaited(_tts.stop());
-    }
-    unawaited(_persistTtsMuted());
-  }
-
-  void _onAutoReadChanged(bool enabled) {
-    setState(() => _autoReadResponses = enabled);
-    unawaited(_persistAutoRead());
   }
 
   Future<void> _speakAssistantReply(String markdownish) async {
@@ -672,8 +702,13 @@ class _ChatScreenState extends State<ChatScreen> with TickerProviderStateMixin {
         return;
       }
       try {
-        final decoded = jsonDecode(response.body);
-        final tree = FoldersTree.fromJson(decoded as Map<String, dynamic>);
+        final decoded = tryDecodeJsonObject(response.body);
+        if (decoded == null) {
+          // ignore: avoid_print
+          print('[GET /folders] empty or non-object JSON body');
+          return;
+        }
+        final tree = FoldersTree.fromJson(decoded);
         if (!mounted) return;
         setState(() {
           _folders
@@ -992,7 +1027,17 @@ class _ChatScreenState extends State<ChatScreen> with TickerProviderStateMixin {
         );
         return;
       }
-      final map = jsonDecode(response.body) as Map<String, dynamic>;
+      final map = tryDecodeJsonObject(response.body);
+      if (map == null) {
+        setState(() => _pendingAttachments.removeWhere((e) => e.id == slot.id));
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(
+            content: Text('Invalid upload response (empty body)'),
+            behavior: SnackBarBehavior.floating,
+          ),
+        );
+        return;
+      }
       final saved = map['filename'] as String?;
       if (saved == null || saved.isEmpty) {
         setState(() => _pendingAttachments.removeWhere((e) => e.id == slot.id));
@@ -1168,18 +1213,34 @@ class _ChatScreenState extends State<ChatScreen> with TickerProviderStateMixin {
       final response = await http.get(Uri.parse(_sessionMessagesUrl(id)));
       if (!mounted) return;
       if (response.statusCode == 200) {
-        final list = jsonDecode(response.body) as List<dynamic>;
-        final loaded = <_ChatMessage>[];
+        final list = tryDecodeJsonList(response.body);
+        if (list == null) {
+          setState(() {
+            _loadingHistory = false;
+            _messages.add(
+              ChatMessage(
+                text: 'Could not load history (empty or invalid JSON)',
+                isUser: false,
+                isError: true,
+              ),
+            );
+          });
+          return;
+        }
+        final loaded = <ChatMessage>[];
         for (final item in list) {
           final m = item as Map<String, dynamic>;
           final role = m['role'] as String? ?? '';
           final content = m['content'] as String? ?? '';
           final att = m['attachment_path'] as String? ??
               m['file_path'] as String?;
+          final inferred = _inferAssistantVisualFromHistory(role, content);
           loaded.add(
-            _ChatMessage(
+            ChatMessage(
               text: content,
               isUser: role == 'user',
+              messageType: inferred.$1,
+              imageUrl: inferred.$2,
               attachmentUrl:
                   att != null && att.isNotEmpty ? _uploadsPublicUrl(att) : null,
               attachmentName: att,
@@ -1206,7 +1267,7 @@ class _ChatScreenState extends State<ChatScreen> with TickerProviderStateMixin {
         setState(() {
           _loadingHistory = false;
           _messages.add(
-            _ChatMessage(
+            ChatMessage(
               text: 'Could not load history (${response.statusCode})',
               isUser: false,
               isError: true,
@@ -1219,7 +1280,7 @@ class _ChatScreenState extends State<ChatScreen> with TickerProviderStateMixin {
       setState(() {
         _loadingHistory = false;
         _messages.add(
-          _ChatMessage(
+          ChatMessage(
             text: 'Could not load history: $e',
             isUser: false,
             isError: true,
@@ -1309,19 +1370,19 @@ class _ChatScreenState extends State<ChatScreen> with TickerProviderStateMixin {
                 () => _desktopSidebarExpanded = !_desktopSidebarExpanded,
               )
           : null,
-      ttsMuted: _ttsMuted,
-      onTtsMutedChanged: _onTtsMutedChanged,
-      autoReadResponses: _autoReadResponses,
-      onAutoReadChanged: _onAutoReadChanged,
       onOpenSettings: () {
-        Navigator.of(context).push<void>(
+        Navigator.of(context)
+            .push<void>(
           MaterialPageRoute<void>(
             builder: (ctx) => ChangeNotifierProvider(
               create: (_) => SettingsDropdownsNotifier(),
               child: const SettingsScreen(),
             ),
           ),
-        );
+        )
+            .then((_) {
+          if (mounted) unawaited(_loadVoicePreferences());
+        });
       },
     );
   }
@@ -1359,7 +1420,7 @@ class _ChatScreenState extends State<ChatScreen> with TickerProviderStateMixin {
   }
 
   Widget _buildPooledAttachmentImage({
-    required _ChatMessage m,
+    required ChatMessage m,
     required double height,
     required BoxFit fit,
     required Color bubbleFg,
@@ -1529,7 +1590,7 @@ class _ChatScreenState extends State<ChatScreen> with TickerProviderStateMixin {
 
   Widget _buildAiMessageBody(
     BuildContext context,
-    _ChatMessage m,
+    ChatMessage m,
     Color foreground,
   ) {
     if (m.isError) {
@@ -1561,127 +1622,207 @@ class _ChatScreenState extends State<ChatScreen> with TickerProviderStateMixin {
     );
   }
 
-  static const Color _kModeFlash = Color(0xFF22C55E);
-  static const Color _kModeBrain = Color(0xFF3B82F6);
-  static const Color _kModeUltimate = Color(0xFFA855F7);
+  /// Caption above assistant image tiles: same ``` Smart Copy as text replies.
+  Widget _buildImageCaptionMarkdown(
+    BuildContext context,
+    String caption,
+    Color foreground,
+  ) {
+    final data = caption.trim().isEmpty ? '\u200b' : caption;
+    return MarkdownBody(
+      data: data,
+      selectable: true,
+      styleSheet: _markdownStyle(context, foreground),
+      builders: <String, MarkdownElementBuilder>{
+        'pre': _kCopyablePreBuilder,
+      },
+    );
+  }
 
-  Widget _buildThinkingModeSelector(ThemeData theme) {
-    final chatState = context.watch<ChatState>();
-    final disabled = _sending;
-    final prep = chatState.preparingMode;
-
-    Widget modeButton({
-      required String mode,
-      required String emoji,
-      required String tooltip,
-      required Color accent,
-    }) {
-      final selected = chatState.selectedMode == mode;
-      return Expanded(
-        child: IconButton(
-          tooltip: tooltip,
-          onPressed: disabled
-              ? null
-              : () => unawaited(chatState.selectModeForUser(mode)),
-          style: IconButton.styleFrom(
-            padding: const EdgeInsets.symmetric(vertical: 14),
-            backgroundColor: selected
-                ? accent.withValues(alpha: 0.22)
-                : theme.colorScheme.surfaceContainerHighest
-                    .withValues(alpha: 0.4),
-            foregroundColor:
-                selected ? accent : theme.colorScheme.onSurfaceVariant,
-            shape: RoundedRectangleBorder(
-              borderRadius: BorderRadius.circular(14),
-              side: BorderSide(
-                color: selected
-                    ? accent
-                    : theme.colorScheme.outlineVariant
-                        .withValues(alpha: 0.5),
-                width: selected ? 2 : 1,
-              ),
-            ),
-          ),
-          icon: Text(emoji, style: const TextStyle(fontSize: 24)),
-        ),
-      );
+  void _onComposerAttachMenuSelected(String value, ChatState chatState) {
+    switch (value) {
+      case 'attach':
+        unawaited(_pickAndUploadAttachment());
+        return;
+      case 'flash':
+        unawaited(chatState.selectModeForUser(ChatMode.flash));
+        return;
+      case 'brain':
+        unawaited(chatState.selectModeForUser(ChatMode.brain));
+        return;
+      case 'ultimate':
+        unawaited(chatState.selectModeForUser(ChatMode.ultimate));
+        return;
+      case 'artist':
+        unawaited(chatState.selectModeForUser(ChatMode.artist));
+        return;
+      default:
+        return;
     }
+  }
 
-    return Column(
-      crossAxisAlignment: CrossAxisAlignment.stretch,
-      children: [
-        Text(
-          'Thinking Mode',
-          style: theme.textTheme.labelLarge?.copyWith(
-            color: theme.colorScheme.onSurfaceVariant,
-            fontWeight: FontWeight.w600,
+  PopupMenuItem<String> _composerModeMenuItem({
+    required ThemeData theme,
+    required ChatState chatState,
+    required bool modeSwitchDisabled,
+    required String value,
+    required ChatMode mode,
+    required String emoji,
+    required String title,
+    required String subtitle,
+  }) {
+    final selected = chatState.chatMode == mode;
+    return PopupMenuItem<String>(
+      value: value,
+      enabled: !modeSwitchDisabled,
+      child: Row(
+        crossAxisAlignment: CrossAxisAlignment.center,
+        children: [
+          SizedBox(
+            width: 28,
+            child: Text(emoji, style: const TextStyle(fontSize: 18)),
           ),
-        ),
-        const SizedBox(height: 8),
-        Row(
-          children: [
-            modeButton(
-              mode: 'flash',
-              emoji: '⚡',
-              tooltip: 'Flash — brief answers',
-              accent: _kModeFlash,
-            ),
-            const SizedBox(width: 8),
-            modeButton(
-              mode: 'brain',
-              emoji: '🧠',
-              tooltip: 'Brain — balanced',
-              accent: _kModeBrain,
-            ),
-            const SizedBox(width: 8),
-            modeButton(
-              mode: 'ultimate',
-              emoji: '💎',
-              tooltip: 'Ultimate — DeepSeek reasoning',
-              accent: _kModeUltimate,
-            ),
-          ],
-        ),
-        if (prep) ...[
-          const SizedBox(height: 10),
-          Material(
-            borderRadius: BorderRadius.circular(10),
-            color: theme.colorScheme.surfaceContainerHighest.withValues(alpha: 0.65),
-            child: Padding(
-              padding: const EdgeInsets.fromLTRB(12, 10, 12, 12),
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.stretch,
-                children: [
-                  Text(
-                    'Preparing AI…',
-                    style: theme.textTheme.titleSmall?.copyWith(
-                      fontWeight: FontWeight.w600,
-                    ),
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Text(
+                  title,
+                  style: theme.textTheme.bodyMedium?.copyWith(
+                    fontWeight: FontWeight.w500,
                   ),
-                  const SizedBox(height: 4),
-                  Text(
-                    'Loading the selected model into memory. Send is paused briefly.',
-                    style: theme.textTheme.bodySmall?.copyWith(
-                      color: theme.colorScheme.onSurfaceVariant,
-                      height: 1.35,
-                    ),
+                ),
+                Text(
+                  subtitle,
+                  style: theme.textTheme.bodySmall?.copyWith(
+                    color: theme.colorScheme.onSurfaceVariant,
+                    height: 1.2,
                   ),
-                  const SizedBox(height: 10),
-                  ClipRRect(
-                    borderRadius: BorderRadius.circular(4),
-                    child: LinearProgressIndicator(
-                      minHeight: 4,
-                      backgroundColor: theme.colorScheme.outlineVariant
-                          .withValues(alpha: 0.35),
-                      color: theme.colorScheme.tertiary,
-                    ),
-                  ),
-                ],
+                ),
+              ],
+            ),
+          ),
+          if (selected)
+            Icon(
+              Icons.check_rounded,
+              size: 22,
+              color: theme.colorScheme.primary,
+            ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildComposerAttachMenuButton({
+    required ThemeData theme,
+    required ChatState chatState,
+    required bool inputLocked,
+  }) {
+    final uploading = _pendingSlotsUploading;
+    final modeSwitchDisabled = _sending || chatState.preparingMode;
+
+    return PopupMenuButton<String>(
+      tooltip: uploading
+          ? 'Uploading…'
+          : 'Attach file or choose thinking mode',
+      enabled: !inputLocked && !uploading,
+      position: PopupMenuPosition.under,
+      offset: const Offset(0, 4),
+      onSelected: (v) => _onComposerAttachMenuSelected(v, chatState),
+      itemBuilder: (context) => <PopupMenuEntry<String>>[
+        PopupMenuItem<String>(
+          value: 'attach',
+          enabled: !inputLocked,
+          child: ListTile(
+            dense: true,
+            contentPadding: EdgeInsets.zero,
+            leading: Icon(
+              Icons.attach_file_outlined,
+              color: theme.colorScheme.onSurfaceVariant,
+            ),
+            title: const Text('Attach image or PDF'),
+            subtitle: Text(
+              'Send a file with your next message',
+              style: theme.textTheme.bodySmall?.copyWith(
+                color: theme.colorScheme.onSurfaceVariant,
               ),
             ),
           ),
-        ],
+        ),
+        const PopupMenuDivider(height: 1),
+        PopupMenuItem<String>(
+          enabled: false,
+          padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
+          child: Text(
+            'Thinking mode',
+            style: theme.textTheme.labelSmall?.copyWith(
+              color: theme.colorScheme.onSurfaceVariant,
+              fontWeight: FontWeight.w700,
+              letterSpacing: 0.4,
+            ),
+          ),
+        ),
+        _composerModeMenuItem(
+          theme: theme,
+          chatState: chatState,
+          modeSwitchDisabled: modeSwitchDisabled,
+          value: 'flash',
+          mode: ChatMode.flash,
+          emoji: '⚡',
+          title: 'Flash',
+          subtitle: 'Brief answers',
+        ),
+        _composerModeMenuItem(
+          theme: theme,
+          chatState: chatState,
+          modeSwitchDisabled: modeSwitchDisabled,
+          value: 'brain',
+          mode: ChatMode.brain,
+          emoji: '🧠',
+          title: 'Brain',
+          subtitle: 'Balanced replies',
+        ),
+        _composerModeMenuItem(
+          theme: theme,
+          chatState: chatState,
+          modeSwitchDisabled: modeSwitchDisabled,
+          value: 'ultimate',
+          mode: ChatMode.ultimate,
+          emoji: '💎',
+          title: 'Ultimate',
+          subtitle: 'Deep reasoning',
+        ),
+        _composerModeMenuItem(
+          theme: theme,
+          chatState: chatState,
+          modeSwitchDisabled: modeSwitchDisabled,
+          value: 'artist',
+          mode: ChatMode.artist,
+          emoji: '🎨',
+          title: 'Artist',
+          subtitle: 'Generate images (SDXL)',
+        ),
       ],
+      child: SizedBox(
+        width: 48,
+        height: 48,
+        child: Center(
+          child: uploading
+              ? SizedBox(
+                  width: 22,
+                  height: 22,
+                  child: CircularProgressIndicator(
+                    strokeWidth: 2,
+                    color: theme.colorScheme.primary,
+                  ),
+                )
+              : Icon(
+                  Icons.attach_file,
+                  color: theme.colorScheme.onSurfaceVariant,
+                ),
+        ),
+      ),
     );
   }
 
@@ -1757,7 +1898,7 @@ class _ChatScreenState extends State<ChatScreen> with TickerProviderStateMixin {
 
         setState(() {
           _messages.add(
-            _ChatMessage(
+            ChatMessage(
               text: bubbleText,
               isUser: true,
               attachmentUrl: _uploadsPublicUrl(fn),
@@ -1817,7 +1958,7 @@ class _ChatScreenState extends State<ChatScreen> with TickerProviderStateMixin {
     if (appendUserBubble) {
       setState(() {
         _messages.add(
-          _ChatMessage(
+          ChatMessage(
             text: userBubbleText,
             isUser: true,
             attachmentUrl: attachmentFilename != null
@@ -1833,10 +1974,10 @@ class _ChatScreenState extends State<ChatScreen> with TickerProviderStateMixin {
     }
 
     try {
-      final mode = context.read<ChatState>().selectedMode;
+      final mode = context.read<ChatState>().chatMode;
       final payload = <String, dynamic>{
         'prompt': prompt,
-        'mode': mode,
+        'mode': mode.apiLabel,
       };
       if (attachmentFilename != null) {
         payload['attachment_filename'] = attachmentFilename;
@@ -1847,32 +1988,85 @@ class _ChatScreenState extends State<ChatScreen> with TickerProviderStateMixin {
         payload['folder_id'] = _selectedFolderId;
       }
 
-      final response = await http
-          .post(
-            Uri.parse(_chatUrl),
-            headers: {'Content-Type': 'application/json; charset=utf-8'},
-            body: jsonEncode(payload),
-          )
-          .timeout(const Duration(minutes: 5));
+      // Artist mode (text-only): SDXL placeholder with timer (see [pendingArtistMode]).
+      if (mode == ChatMode.artist &&
+          attachmentFilename == null &&
+          _messages.isNotEmpty &&
+          _messages.last.isUser) {
+        final hasArtistPlaceholder = _messages.length >= 2 &&
+            !_messages.last.isUser &&
+            _messages.last.isGenerating &&
+            _messages.last.pendingArtistMode;
+        if (!hasArtistPlaceholder) {
+          setState(() {
+            _messages.add(
+              ChatMessage(
+                text:
+                    '🧠 DeepSeek is expanding your prompt for better quality...',
+                isUser: false,
+                isGenerating: true,
+                pendingArtistMode: true,
+              ),
+            );
+          });
+          _maybeScrollToBottom();
+        }
+      } else if (_promptContainsDrawForImageWorker(prompt) &&
+          _messages.isNotEmpty &&
+          _messages.last.isUser) {
+        final hasPlaceholder = _messages.length >= 2 &&
+            !_messages.last.isUser &&
+            _messages.last.isGenerating &&
+            _messages.last.pendingImageWorker;
+        if (!hasPlaceholder) {
+          setState(() {
+            _messages.add(
+              ChatMessage(
+                text:
+                    '🎨 Specialist Worker: Image Generation in progress...',
+                isUser: false,
+                isGenerating: true,
+                pendingImageWorker: true,
+              ),
+            );
+          });
+          _maybeScrollToBottom();
+        }
+      }
+
+      final res = await kApiDio.post<Map<String, dynamic>>(
+        '/chat',
+        data: payload,
+      );
 
       if (!mounted) {
         return null;
       }
 
-      if (response.statusCode == 200) {
-        final map = jsonDecode(response.body) as Map<String, dynamic>;
-        final reply = map['response'] as String? ?? response.body;
+      if (res.statusCode == 200 && res.data != null) {
+        final map = Map<String, dynamic>.from(res.data!);
+        final reply = map['response'] as String? ?? '';
         final sid = _parseSessionIdFromJson(map);
         final usedMode = map['used_mode'] as String?;
         final genSec = (map['generation_duration'] as num?)?.toDouble();
+        final visual = _parseChatResponseVisual(map);
         setState(() {
           if (sid != null) {
             _currentSessionId = sid;
           }
+          if (_messages.isNotEmpty &&
+              !_messages.last.isUser &&
+              _messages.last.isGenerating &&
+              (_messages.last.pendingImageWorker ||
+                  _messages.last.pendingArtistMode)) {
+            _messages.removeLast();
+          }
           _messages.add(
-            _ChatMessage(
+            ChatMessage(
               text: reply,
               isUser: false,
+              messageType: visual.$1,
+              imageUrl: visual.$2,
               usedMode: usedMode,
               generationSeconds: genSec,
             ),
@@ -1888,10 +2082,21 @@ class _ChatScreenState extends State<ChatScreen> with TickerProviderStateMixin {
         }
         return reply;
       }
+      final errBody = res.data == null
+          ? ''
+          : res.data is String
+              ? res.data as String
+              : jsonEncode(res.data);
       setState(() {
+        if (_messages.isNotEmpty &&
+            _messages.last.isGenerating &&
+            (_messages.last.pendingImageWorker ||
+                _messages.last.pendingArtistMode)) {
+          _messages.removeLast();
+        }
         _messages.add(
-          _ChatMessage(
-            text: 'Error ${response.statusCode}: ${response.body}',
+          ChatMessage(
+            text: 'Error ${res.statusCode}: $errBody',
             isUser: false,
             isError: true,
           ),
@@ -1904,8 +2109,14 @@ class _ChatScreenState extends State<ChatScreen> with TickerProviderStateMixin {
         return null;
       }
       setState(() {
+        if (_messages.isNotEmpty &&
+            _messages.last.isGenerating &&
+            (_messages.last.pendingImageWorker ||
+                _messages.last.pendingArtistMode)) {
+          _messages.removeLast();
+        }
         _messages.add(
-          _ChatMessage(text: 'Request failed: $e', isUser: false, isError: true),
+          ChatMessage(text: 'Request failed: $e', isUser: false, isError: true),
         );
       });
       _maybeScrollToBottom();
@@ -2046,7 +2257,7 @@ class _ChatScreenState extends State<ChatScreen> with TickerProviderStateMixin {
   }
 
   /// Bottom-right performance line for assistant bubbles (emoji + mode • duration).
-  Widget _buildAiMessagePerfFooter(ThemeData theme, _ChatMessage m) {
+  Widget _buildAiMessagePerfFooter(ThemeData theme, ChatMessage m) {
     final line = _aiBubblePerfLine(m);
     if (line.isEmpty) {
       return const SizedBox.shrink();
@@ -2069,7 +2280,7 @@ class _ChatScreenState extends State<ChatScreen> with TickerProviderStateMixin {
     );
   }
 
-  Widget _buildMessageBubble(BuildContext context, _ChatMessage m, int index) {
+  Widget _buildMessageBubble(BuildContext context, ChatMessage m, int index) {
     final theme = Theme.of(context);
     final isUser = m.isUser;
 
@@ -2093,125 +2304,62 @@ class _ChatScreenState extends State<ChatScreen> with TickerProviderStateMixin {
       bottomRight: Radius.circular(isUser ? 8 : 22),
     );
 
-    final bubble = Material(
-      color: bubbleBg,
-      elevation: 0,
-      surfaceTintColor: Colors.transparent,
-      borderRadius: borderRadius,
-      clipBehavior: Clip.antiAlias,
-        child: Padding(
-        padding: const EdgeInsets.fromLTRB(16, 12, 12, 8),
-        child: Column(
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          children: [
-            if (m.hasAttachment) ...[
-              ClipRRect(
-                borderRadius: BorderRadius.circular(12),
-                child: _filenameLooksLikeImage(m.attachmentName ?? '')
-                    ? _buildPooledAttachmentImage(
-                        m: m,
-                        height: 120,
-                        fit: BoxFit.cover,
-                        bubbleFg: bubbleFg,
-                        theme: theme,
-                      )
-                    : Container(
-                        height: 72,
-                        padding: const EdgeInsets.all(12),
-                        color: theme.colorScheme.surfaceContainerHighest,
-                        child: Row(
-                          children: [
-                            Icon(
-                              _attachmentIconForFilename(
-                                m.attachmentName ?? '',
-                              ),
-                              color: bubbleFg,
-                            ),
-                            const SizedBox(width: 12),
-                            Expanded(
-                              child: Text(
-                                m.attachmentName ?? 'Attachment',
-                                maxLines: 2,
-                                overflow: TextOverflow.ellipsis,
-                                style: theme.textTheme.bodyMedium?.copyWith(
-                                  color: bubbleFg,
-                                ),
-                              ),
-                            ),
-                          ],
-                        ),
-                      ),
-              ),
-              const SizedBox(height: 8),
-            ],
-            if (isUser && m.text.trim().isNotEmpty)
-              SelectableText(
-                m.text,
-                style: theme.textTheme.bodyLarge?.copyWith(
-                  color: bubbleFg,
-                  height: 1.45,
-                ),
+    Widget? attachmentStrip;
+    if (m.hasAttachment) {
+      attachmentStrip = ClipRRect(
+        borderRadius: BorderRadius.circular(12),
+        child: _filenameLooksLikeImage(m.attachmentName ?? '')
+            ? _buildPooledAttachmentImage(
+                m: m,
+                height: 120,
+                fit: BoxFit.cover,
+                bubbleFg: bubbleFg,
+                theme: theme,
               )
-            else if (!isUser)
-              _buildAiMessageBody(context, m, bubbleFg),
-            if (!isUser && !m.isError) _buildAiMessagePerfFooter(theme, m),
-            const SizedBox(height: 4),
-            if (isUser)
-              Align(
-                alignment: Alignment.centerRight,
-                child: IconButton(
-                  tooltip: 'Edit and resend',
-                  onPressed:
-                      m.hasAttachment ? null : () => _editUserMessage(index),
-                  visualDensity: VisualDensity.compact,
-                  style: IconButton.styleFrom(
-                    foregroundColor: bubbleFg.withValues(alpha: 0.85),
-                    minimumSize: const Size(40, 40),
-                    tapTargetSize: MaterialTapTargetSize.shrinkWrap,
-                  ),
-                  icon: const Icon(Icons.edit_outlined, size: 20),
-                ),
-              )
-            else
-              Align(
-                alignment: Alignment.centerLeft,
+            : Container(
+                height: 72,
+                padding: const EdgeInsets.all(12),
+                color: theme.colorScheme.surfaceContainerHighest,
                 child: Row(
-                  mainAxisSize: MainAxisSize.min,
                   children: [
-                    IconButton(
-                      tooltip: 'Copy',
-                      onPressed: () => _copyAiText(m.text),
-                      visualDensity: VisualDensity.compact,
-                      style: IconButton.styleFrom(
-                        foregroundColor: bubbleFg.withValues(alpha: 0.8),
-                        minimumSize: const Size(40, 40),
-                        tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                    Icon(
+                      _attachmentIconForFilename(
+                        m.attachmentName ?? '',
                       ),
-                      icon: const Icon(Icons.copy_rounded, size: 20),
+                      color: bubbleFg,
                     ),
-                    IconButton(
-                      tooltip: 'Read aloud',
-                      onPressed: () => _onAssistantSpeakPressed(m.text),
-                      visualDensity: VisualDensity.compact,
-                      style: IconButton.styleFrom(
-                        foregroundColor: bubbleFg.withValues(alpha: 0.8),
-                        minimumSize: const Size(40, 40),
-                        tapTargetSize: MaterialTapTargetSize.shrinkWrap,
-                      ),
-                      icon: Icon(
-                        Icons.volume_up_rounded,
-                        size: 20,
-                        color: _ttsMuted
-                            ? bubbleFg.withValues(alpha: 0.35)
-                            : bubbleFg.withValues(alpha: 0.85),
+                    const SizedBox(width: 12),
+                    Expanded(
+                      child: Text(
+                        m.attachmentName ?? 'Attachment',
+                        maxLines: 2,
+                        overflow: TextOverflow.ellipsis,
+                        style: theme.textTheme.bodyMedium?.copyWith(
+                          color: bubbleFg,
+                        ),
                       ),
                     ),
                   ],
                 ),
               ),
-          ],
-        ),
-      ),
+      );
+    }
+
+    final bubble = MessageBubble(
+      message: m,
+      index: index,
+      theme: theme,
+      bubbleBg: bubbleBg,
+      bubbleFg: bubbleFg,
+      borderRadius: borderRadius,
+      ttsMuted: _ttsMuted,
+      attachmentStrip: attachmentStrip,
+      buildAssistantMarkdown: _buildAiMessageBody,
+      buildImageCaptionMarkdown: _buildImageCaptionMarkdown,
+      buildPerfFooter: _buildAiMessagePerfFooter,
+      onEditUserMessage: _editUserMessage,
+      onCopyEntireMessage: _copyAiText,
+      onSpeakAssistant: _onAssistantSpeakPressed,
     );
 
     final maxBubbleWidth = MediaQuery.sizeOf(context).width * 0.88;
@@ -2323,12 +2471,16 @@ class _ChatScreenState extends State<ChatScreen> with TickerProviderStateMixin {
                   : ListView.builder(
                       controller: _scrollController,
                       padding: const EdgeInsets.fromLTRB(12, 16, 12, 16),
-                      itemCount: _messages.length + (_sending ? 1 : 0),
+                      itemCount: _messages.length +
+                          (_sending && !_suppressTypingForImagePlaceholder
+                              ? 1
+                              : 0),
                       itemBuilder: (context, index) {
-                        if (_sending && index == _messages.length) {
+                        if (_sending &&
+                            !_suppressTypingForImagePlaceholder &&
+                            index == _messages.length) {
                           final ultimate =
-                              chatState.selectedMode.toLowerCase() ==
-                                  'ultimate';
+                              chatState.chatMode == ChatMode.ultimate;
                           return _TypingIndicator(
                             colorScheme: theme.colorScheme,
                             deepThinking: ultimate,
@@ -2366,31 +2518,13 @@ class _ChatScreenState extends State<ChatScreen> with TickerProviderStateMixin {
                 children: [
                   if (_pendingAttachments.isNotEmpty)
                     _buildPendingAttachmentStrip(theme),
-                  Padding(
-                    padding: const EdgeInsets.only(bottom: 10),
-                    child: _buildThinkingModeSelector(theme),
-                  ),
                   Row(
                     crossAxisAlignment: CrossAxisAlignment.end,
                     children: [
-                      IconButton(
-                        tooltip: _pendingSlotsUploading
-                            ? 'Uploading…'
-                            : 'Attach image or PDF',
-                        onPressed: inputLocked ? null : _pickAndUploadAttachment,
-                        icon: _pendingSlotsUploading
-                            ? SizedBox(
-                                width: 22,
-                                height: 22,
-                                child: CircularProgressIndicator(
-                                  strokeWidth: 2,
-                                  color: theme.colorScheme.primary,
-                                ),
-                              )
-                            : Icon(
-                                Icons.attach_file,
-                                color: theme.colorScheme.onSurfaceVariant,
-                              ),
+                      _buildComposerAttachMenuButton(
+                        theme: theme,
+                        chatState: chatState,
+                        inputLocked: inputLocked,
                       ),
                       Expanded(
                         child: TextField(

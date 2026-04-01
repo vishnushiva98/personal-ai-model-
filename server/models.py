@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import enum
 from datetime import datetime
 
 from sqlalchemy import (
@@ -15,6 +16,15 @@ from sqlalchemy import (
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from database import Base
+
+
+class ThinkingMode(str, enum.Enum):
+    """Canonical thinking/chat modes; stored lowercase in DB (``last_used_mode``, ``used_mode``)."""
+
+    FLASH = "flash"
+    BRAIN = "brain"
+    ULTIMATE = "ultimate"
+    ARTIST = "artist"
 
 
 class Folder(Base):
@@ -106,7 +116,7 @@ class SystemSettings(Base):
         nullable=False,
         default=0.7,
     )
-    # flash | brain | ultimate — persisted for next app launch.
+    # flash | brain | ultimate | artist — persisted for next app launch (see [ThinkingMode]).
     last_used_mode: Mapped[str] = mapped_column(
         String(32),
         nullable=False,
@@ -157,7 +167,7 @@ class Message(Base):
         nullable=False,
         default=datetime.utcnow,
     )
-    # Filled on assistant rows: thinking mode + Ollama generation time (seconds).
+    # Filled on assistant rows: thinking mode ([ThinkingMode]) + generation time (seconds).
     used_mode: Mapped[str | None] = mapped_column(String(32), nullable=True)
     generation_duration: Mapped[float | None] = mapped_column(
         Float,

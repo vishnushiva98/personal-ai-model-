@@ -5,9 +5,9 @@ import 'package:flutter/foundation.dart';
 import 'package:http/http.dart' as http;
 
 import 'api_config.dart';
+import 'chat_models.dart';
 
-/// Shared chat UI state (thinking mode for POST /chat `mode` field).
-/// Values: `flash`, `brain`, `ultimate` (backend normalizes casing).
+/// Shared chat UI state ([ChatMode] for POST `/chat` `mode` field).
 /// [last_used_mode] is persisted in SQLite via `PATCH /settings/last-used-mode`.
 /// [preparingMode] is true briefly after a mode change while the UI blocks send
 /// and the backend runs `POST /warmup` to load the target model.
@@ -18,8 +18,11 @@ import 'api_config.dart';
 class ChatState extends ChangeNotifier {
   static const String kDefaultAiDisplayName = 'Lumina AI';
 
-  /// Matches server default for a fresh DB (`ultimate`).
-  String selectedMode = 'ultimate';
+  /// Matches server default for a fresh DB ([ChatMode.ultimate]).
+  ChatMode chatMode = ChatMode.ultimate;
+
+  /// Lowercase storage key (e.g. parity with backend `used_mode`).
+  String get selectedMode => chatMode.storageKey;
 
   /// Raw `ai_name` from the backend (trimmed for display via [displayAiName]).
   String _aiNameRaw = '';
@@ -40,21 +43,17 @@ class ChatState extends ChangeNotifier {
   /// Block send / show status ~4s so large models can start loading (client-side UX).
   static const Duration _modeSwitchUiHold = Duration(seconds: 4);
 
-  static String normalizeMode(String? raw) {
-    final k = (raw ?? '').trim().toLowerCase();
-    if (k == 'flash' || k == 'brain' || k == 'ultimate') {
-      return k;
-    }
-    return 'ultimate';
-  }
+  /// Normalizes backend / settings strings to a storage key (lowercase).
+  static String normalizeMode(String? raw) =>
+      ChatMode.fromStorage(raw).storageKey;
 
   /// Apply `GET /settings` without writing back (app startup / hydrate).
   void applyBackendMode(String? raw) {
-    final n = normalizeMode(raw);
-    if (selectedMode == n) {
+    final n = ChatMode.fromStorage(raw);
+    if (chatMode == n) {
       return;
     }
-    selectedMode = n;
+    chatMode = n;
     notifyListeners();
   }
 
@@ -76,18 +75,17 @@ class ChatState extends ChangeNotifier {
   }
 
   /// User changed the toggle: update mode, show preparing state, persist + warmup.
-  Future<void> selectModeForUser(String mode) async {
-    final n = normalizeMode(mode);
-    if (selectedMode == n) {
+  Future<void> selectModeForUser(ChatMode mode) async {
+    if (chatMode == mode) {
       return;
     }
 
     final gen = ++_modeSwitchGeneration;
     preparingMode = true;
-    selectedMode = n;
+    chatMode = mode;
     notifyListeners();
 
-    unawaited(_persistModeAndWarmup(n));
+    unawaited(_persistModeAndWarmup(mode.storageKey));
 
     await Future<void>.delayed(_modeSwitchUiHold);
     if (_modeSwitchGeneration != gen) {

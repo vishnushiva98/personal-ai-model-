@@ -8,8 +8,8 @@
 |------------|----------------|
 | **Text chat** | REST `POST /chat`, GitHub-flavored **markdown** (syntax highlighting, **Copy** on fenced code), sessions + folders |
 | **Voice** | **Input:** `speech_to_text` (platform STT, including Windows). **Output:** `flutter_tts` |
-| **Images** | Uploads + **vision** model (`OLLAMA_VISION_MODEL`, default **llava**); replies start with a short **Vision mode** line, then the analysis |
-| **Thinking modes** | **Flash**, **Brain**, **Ultimate** — maps to Ollama text models + mode instructions; switching runs **`POST /warmup`** and briefly locks send |
+| **Images** | Uploads + **vision** model (`OLLAMA_VISION_MODEL`, default **llava**); **Artist** mode uses local **SDXL-Turbo** (diffusers) for text-to-image; draw-style prompts can also trigger local generation |
+| **Thinking modes** | **Flash**, **Brain**, **Ultimate**, **Artist** — text modes map to Ollama + instructions; **Artist** bypasses Ollama for image turns; switching runs **`POST /warmup`** (text models) and briefly locks send |
 | **Persona** | SQLite source of truth: **`GET /settings`**, **`PUT /settings`**, **`GET /settings/options`**, persisted **`last_used_mode`** |
 | **Session titles** | First turn in a chat: background **`/api/generate`** (**`OLLAMA_MODEL_SESSION_TITLE`**, default `llama3.2`) → **three-word** title |
 | **Chat polish** | Ultimate typing row: live **timer**; **Show Reasoning** for extracted CoT; **smart auto-scroll**; assistant footer can show **mode + generation time** |
@@ -43,6 +43,14 @@ cd server; python -m venv venv; .\venv\Scripts\activate; pip install -r requirem
 ```
 
 The API listens on **port 8000** by default (`python main.py` → Uvicorn). Use **Ctrl+C** to stop.
+
+`server/requirements.txt` already pins **`torch`**, **`diffusers`**, **`transformers`**, **`accelerate`**, and related deps for **Artist / SDXL** and other features. If you prefer to install or refresh those explicitly in an activated venv, run in a terminal:
+
+```bash
+pip install diffusers transformers accelerate torch
+```
+
+(On Windows PowerShell, same command after `.\venv\Scripts\activate`. For a CUDA GPU, install the **appropriate `torch` build** for your platform from [PyTorch](https://pytorch.org/get-started/locally/) first if the default wheel is CPU-only.)
 
 **macOS / Linux** (equivalent):
 
@@ -101,17 +109,18 @@ So: **SQLite persona** = who the assistant is; **KV system prompt + RAG + mode**
 
 ### Thinking modes
 
-The Flutter **Thinking Mode** control sets `selectedMode` (`flash` | `brain` | `ultimate`) on `POST /chat`. The backend maps that to an Ollama **text** model and appends a short mode line to the second system message.
+The Flutter **Thinking Mode** control sets **`ChatMode`** (`flash` | `brain` | `ultimate` | `artist`); `POST /chat` sends a title-case **`mode`** (e.g. **`Artist`**). The backend maps text modes to an Ollama **text** model and appends a short mode line to the second system message. **Artist** (no vision attachment) runs **SDXL-Turbo** locally and returns **`type: "image"`** with no Ollama call for that turn.
 
 | Mode | Typical model (env defaults) | System flavor |
 |------|-------------------------------|---------------|
 | **Flash** | `llama3.2` (`OLLAMA_MODEL_FLASH`) | Extremely brief replies |
 | **Brain** | `llama3.2` (`OLLAMA_MODEL_BRAIN`) | Balanced, precise default |
 | **Ultimate** | `deepseek-r1:8b` (`OLLAMA_MODEL_ULTIMATE`) | Longer, “reasoning-oriented” instruction |
+| **Artist** | **Stable Diffusion XL Turbo** (`stabilityai/sdxl-turbo` via diffusers; response `model` **`Stable-Diffusion-Turbo`**) | Text-to-image (2 steps @ 512×512); structured markdown includes a **code block** with the prompt |
 
 The **`POST /chat`** JSON response includes **`used_mode`** and server-measured **`generation_duration`** (seconds); the Flutter client can show a compact **mode · time** line on assistant bubbles.
 
-**Context window:** `OLLAMA_NUM_CTX` is **8192** in `server/main.py` for **all** text generations (Flash, Brain, Ultimate). Ultimate does not use a separate context constant — it shares the same `num_ctx` budget; the main difference is the **weights** (DeepSeek R1) and the **Ultimate** system line.
+**Context window:** `OLLAMA_NUM_CTX` is **8192** in `server/main.py` for **all** text generations (Flash, Brain, Ultimate). **Artist** image turns do not use Ollama context. Ultimate does not use a separate context constant — it shares the same `num_ctx` budget; the main difference is the **weights** (DeepSeek R1) and the **Ultimate** system line.
 
 **Vision turns:** If the user attaches an **image** (drop, picker, or drag‑and‑drop on desktop), the server routes that turn to a **vision-capable** model (`_vision_model_for_image` → **`OLLAMA_VISION_MODEL`**, default `llava`) instead of the Flash/Brain/Ultimate **text** model. The saved assistant message begins with a fixed preamble (*“I see you’ve shared an image. Switching to Vision mode to analyze…”*) followed by the model’s answer.
 
@@ -212,6 +221,9 @@ If errors persist, increase the Flutter timeout or check **proxies / firewalls**
 | `OLLAMA_MODEL_SESSION_TITLE` | `llama3.2` | Background **three-word** chat title on first turn (`/api/generate`) |
 | `OLLAMA_VISION_MODEL` | `llava` | Image attachments (vision Ollama model name) |
 | `OLLAMA_NUM_CTX` | `8192` (constant in code) | Context window |
+| `SDXL_DEVICE` | *(auto)* `cuda` if available else `cpu` | Force `cpu` or `cuda` for local SDXL |
+| `OLLAMA_UNLOAD_BEFORE_SDXL` | `1` (true) | Unload Ollama models before SDXL to reduce VRAM spikes (~16 GB GPUs) |
+| `PUBLIC_BASE_URL` | *(empty)* | Optional absolute base for image URLs in markdown |
 | `CHROMA_DATA_DIR`, `RAG_TOP_K`, … | see `server/rag_memory.py` | RAG |
 
 API base for the app: **`lib/api_config.dart`** → `kApiBase`.
