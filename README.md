@@ -6,13 +6,16 @@
 
 | Capability | Implementation |
 |------------|----------------|
-| **Text chat** | REST `POST /chat`, markdown rendering, session + folder organization |
+| **Text chat** | REST `POST /chat`, GitHub-flavored **markdown** (syntax highlighting, **Copy** on fenced code), sessions + folders |
 | **Voice** | **Input:** `speech_to_text` (platform STT, including Windows). **Output:** `flutter_tts` |
-| **Images** | Uploads + **vision** models via Ollama (`images` in chat API) |
-| **Thinking modes** | **Flash**, **Brain**, and **Ultimate** — different Ollama models and system instructions |
-| **Persona** | `SystemSettings` + editable system prompt (Settings screen) |
+| **Images** | Uploads + **vision** model (`OLLAMA_VISION_MODEL`, default **llava**); replies start with a short **Vision mode** line, then the analysis |
+| **Thinking modes** | **Flash**, **Brain**, **Ultimate** — maps to Ollama text models + mode instructions; switching runs **`POST /warmup`** and briefly locks send |
+| **Persona** | SQLite source of truth: **`GET /settings`**, **`PUT /settings`**, **`GET /settings/options`**, persisted **`last_used_mode`** |
+| **Session titles** | First turn in a chat: background **`/api/generate`** (**`OLLAMA_MODEL_SESSION_TITLE`**, default `llama3.2`) → **three-word** title |
+| **Chat polish** | Ultimate typing row: live **timer**; **Show Reasoning** for extracted CoT; **smart auto-scroll**; assistant footer can show **mode + generation time** |
+| **App bar** | **AI name** from settings (default label **Lumina AI** if empty); green dot when the backend settings endpoint responds |
 
-**Stack:** Flutter (Windows primary target; Android/iOS/desktop-capable), FastAPI, Ollama, SQLite, optional ChromaDB for embeddings.
+**Stack:** Flutter (Windows primary target; Android/iOS/desktop-capable), FastAPI, Ollama, SQLite, optional ChromaDB for embeddings. Notable Dart packages: **`provider`**, **`flutter_markdown`**, **`flutter_highlight`**, **`markdown`**, **`desktop_drop`** (drag-and-drop on supported desktops).
 
 ---
 
@@ -106,9 +109,25 @@ The Flutter **Thinking Mode** control sets `selectedMode` (`flash` | `brain` | `
 | **Brain** | `llama3.2` (`OLLAMA_MODEL_BRAIN`) | Balanced, precise default |
 | **Ultimate** | `deepseek-r1:8b` (`OLLAMA_MODEL_ULTIMATE`) | Longer, “reasoning-oriented” instruction |
 
+The **`POST /chat`** JSON response includes **`used_mode`** and server-measured **`generation_duration`** (seconds); the Flutter client can show a compact **mode · time** line on assistant bubbles.
+
 **Context window:** `OLLAMA_NUM_CTX` is **8192** in `server/main.py` for **all** text generations (Flash, Brain, Ultimate). Ultimate does not use a separate context constant — it shares the same `num_ctx` budget; the main difference is the **weights** (DeepSeek R1) and the **Ultimate** system line.
 
-**Vision turns:** If the user attaches an **image**, the server routes to a **vision-capable** model (`OLLAMA_VISION_MODEL`, default `llava`) instead of the mode’s text-only model.
+**Vision turns:** If the user attaches an **image** (drop, picker, or drag‑and‑drop on desktop), the server routes that turn to a **vision-capable** model (`_vision_model_for_image` → **`OLLAMA_VISION_MODEL`**, default `llava`) instead of the Flash/Brain/Ultimate **text** model. The saved assistant message begins with a fixed preamble (*“I see you’ve shared an image. Switching to Vision mode to analyze…”*) followed by the model’s answer.
+
+### Session auto-title (first message)
+
+On the **first** message of a session (`GET` history empty prior to the turn), the API still returns the chat response immediately; in the **background** it calls Ollama **`/api/generate`** with **`OLLAMA_MODEL_SESSION_TITLE`** (default `llama3.2`) to produce a **three-word** title and updates the `sessions.title` row. Refresh the sidebar (or rely on the client’s `fetchFolders` after send) to see it.
+
+### Reasoning & code in the Flutter client
+
+Assistant markdown uses **`flutter_markdown`** plus **`flutter_highlight`** (VS Code–style **vs2015** theme) for fenced code blocks. **`CopyableCodeBlockBuilder`** adds a **Copy** control on each block. Chain-of-thought segments (several regex patterns, including common DeepSeek / fenced *reasoning* blocks—see **`lib/assistant_markdown.dart`**) are stripped from the main body and shown in a collapsible **Show Reasoning** row (light-bulb label).
+
+While a reply is in flight, the chat list **keeps scrolling to the bottom** unless the user has **scrolled up** beyond a small threshold (then auto-follow pauses until they return near the bottom or send again).
+
+### Settings sync & mode warmup
+
+On startup the client **`GET /settings`** and applies **`last_used_mode`** and **AI name** (and marks the backend “online” after a successful fetch). Changing thinking mode runs **`PATCH /settings/last-used-mode`**, **`POST /warmup`** for the target model, and a short **“Preparing AI…”** UX hold on send.
 
 ### State management — `activeFolderId` and new chats
 
@@ -180,7 +199,7 @@ If errors persist, increase the Flutter timeout or check **proxies / firewalls**
 | Phase | Focus |
 |-------|--------|
 | **Next** | **Local vector DB (RAG) for file memory** — Expand reliable chunking, retrieval quality, and optional metadata (folder/session scoping); Chroma + embeddings are already wired for many text/PDF types. |
-| **Next** | **Multi-model image vision** — Smarter routing (user or per-attachment model choice), broader vision model support, and tighter UX around **`OLLAMA_VISION_MODEL`** vs mode presets. |
+| **Next** | **Vision UX** — Optional per-session or per-drop model override on top of **`OLLAMA_VISION_MODEL`** / vision preamble behavior. |
 
 ---
 
@@ -190,7 +209,8 @@ If errors persist, increase the Flutter timeout or check **proxies / firewalls**
 |----------|---------|------|
 | `OLLAMA_HOST` | `http://localhost:11434` | Ollama base URL |
 | `OLLAMA_MODEL_FLASH` / `BRAIN` / `ULTIMATE` | `llama3.2` / `llama3.2` / `deepseek-r1:8b` | Per-mode text models |
-| `OLLAMA_VISION_MODEL` | `llava` | Image attachments |
+| `OLLAMA_MODEL_SESSION_TITLE` | `llama3.2` | Background **three-word** chat title on first turn (`/api/generate`) |
+| `OLLAMA_VISION_MODEL` | `llava` | Image attachments (vision Ollama model name) |
 | `OLLAMA_NUM_CTX` | `8192` (constant in code) | Context window |
 | `CHROMA_DATA_DIR`, `RAG_TOP_K`, … | see `server/rag_memory.py` | RAG |
 
